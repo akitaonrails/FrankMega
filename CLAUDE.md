@@ -4,7 +4,7 @@
 
 Security-hardened, self-hosted file sharing service. Users upload files, get time-limited shareable links with download counters. Deployed as a Docker container behind Cloudflare Tunnel at `frankmega.example.com`.
 
-**Stack:** Ruby 3.4.8, Rails 8.1.2, SQLite3, Tailwind CSS v4, Propshaft, Importmap, Solid Queue/Cache/Cable, Puma + Thruster.
+**Stack:** Ruby 3.4.13, Rails 8.1.2, SQLite3, Tailwind CSS v4, Propshaft, Importmap, Solid Queue/Cache/Cable, Puma + Thruster.
 
 ## Commands
 

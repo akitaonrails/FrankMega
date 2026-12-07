@@ -6,8 +6,8 @@
 
 # For a containerized dev environment, see Dev Containers: https://guides.rubyonrails.org/getting_started_with_devcontainer.html
 
-# Pinned 2026-08-15 from Docker Hub's ruby:3.4.8-slim manifest.
-FROM docker.io/library/ruby:3.4.8-slim@sha256:f8995929e4eb94f187b6a29ae6bd7e6c87c45e5aa83251752eff7e07d0f10515 AS base
+# Pinned 2026-12-07 from Docker Hub's ruby:3.4.13-slim manifest.
+FROM docker.io/library/ruby:3.4.13-slim@sha256:d1495ff8630c2f86d61f9bda1b8951851f90274aa840c7e62e97876f7c4b3130 AS base
 
 # Rails app lives here
 WORKDIR /rails

@@ -46,13 +46,13 @@ Cloudflare plans impose a maximum request body size, commonly 100 MB on Free/Pro
 
 ```bash
 # Secret key base
-docker run --rm ruby:3.4.8-slim ruby -e "puts SecureRandom.hex(64)"
+docker run --rm ruby:3.4.13-slim ruby -e "puts SecureRandom.hex(64)"
 
 # ActiveRecord encryption keys (generates 3 keys, one per line)
-docker run --rm ruby:3.4.8-slim ruby -e "3.times { puts SecureRandom.hex(32) }"
+docker run --rm ruby:3.4.13-slim ruby -e "3.times { puts SecureRandom.hex(32) }"
 
 # First-run setup token
-docker run --rm ruby:3.4.8-slim ruby -e "puts SecureRandom.hex(32)"
+docker run --rm ruby:3.4.13-slim ruby -e "puts SecureRandom.hex(32)"
 ```
 
 ### 3. Create a `.env` file
@@ -128,7 +128,7 @@ The app automatically trusts [Cloudflare IP ranges](https://www.cloudflare.com/i
 
 ### Prerequisites
 
-- Ruby 3.4.8 (use [mise](https://mise.jdx.dev/), rbenv, or asdf)
+- Ruby 3.4.13 (use [mise](https://mise.jdx.dev/), rbenv, or asdf)
 - Bundler
 
 ### Setup
