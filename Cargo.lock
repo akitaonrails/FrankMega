@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "frank_mega"
-version = "1.0.2"
+version = "2.0.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
