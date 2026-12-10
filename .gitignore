@@ -47,3 +47,7 @@
 # Rust / Topcoat build artifacts
 /target/
 /assets/
+
+# Coverage artifacts (cargo llvm-cov)
+*.profraw
+*.profdata
