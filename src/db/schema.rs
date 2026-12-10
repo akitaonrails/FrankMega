@@ -161,7 +161,8 @@ const SCHEMA_DDL: &[&str] = &[
 /// and seeds the 33 default `AllowedMimeType` rows via `find_or_create` semantics.
 pub async fn bootstrap_schema_and_seeds(pool: &SqlitePool, env_name: &str) -> AppResult<()> {
     for ddl in SCHEMA_DDL {
-        sqlx::query(ddl).execute(pool).await?;
+        // Static DDL from `SCHEMA_DDL`, never user input.
+        sqlx::query(sqlx::AssertSqlSafe(*ddl)).execute(pool).await?;
     }
 
     for &version in RAILS_SCHEMA_MIGRATION_VERSIONS {

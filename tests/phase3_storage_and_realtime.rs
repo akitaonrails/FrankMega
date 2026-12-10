@@ -703,7 +703,7 @@ async fn sqlx_expire(h: &TestHarness, file_id: i64) {
     .await;
 }
 
-async fn sqlx_exec(h: &TestHarness, sql: &str, id: i64) {
+async fn sqlx_exec(h: &TestHarness, sql: &'static str, id: i64) {
     sqlx::query(sql)
         .bind(id)
         .execute(h.state.db.pool())

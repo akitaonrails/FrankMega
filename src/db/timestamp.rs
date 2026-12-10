@@ -6,7 +6,7 @@ use sqlx::{
     Database, Decode, Encode, Sqlite, Type,
     encode::IsNull,
     error::BoxDynError,
-    sqlite::{SqliteArgumentValue, SqliteTypeInfo, SqliteValueRef},
+    sqlite::{SqliteArgumentsBuffer, SqliteTypeInfo, SqliteValueRef},
 };
 
 use crate::error::{AppError, AppResult};
@@ -181,10 +181,7 @@ impl Type<Sqlite> for SqliteTimestamp {
 }
 
 impl<'q> Encode<'q, Sqlite> for SqliteTimestamp {
-    fn encode_by_ref(
-        &self,
-        args: &mut Vec<SqliteArgumentValue<'q>>,
-    ) -> Result<IsNull, BoxDynError> {
+    fn encode_by_ref(&self, args: &mut SqliteArgumentsBuffer) -> Result<IsNull, BoxDynError> {
         let formatted = self.format_sqlite();
         <String as Encode<'q, Sqlite>>::encode(formatted, args)
     }
