@@ -1170,7 +1170,7 @@ dependencies = [
  "flate2",
  "futures-core",
  "futures-util",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http-body",
  "http-body-util",
  "indexmap 2.14.2",
