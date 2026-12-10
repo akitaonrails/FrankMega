@@ -52,7 +52,7 @@ webauthn-rs = { version = "0.6.3", features = [
 webauthn-rs-core = "0.6.3"
 webauthn-rs-proto = "0.6.3"
 serde_cbor_2 = "0.13"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 pbkdf2 = { version = "0.12", features = ["hmac"] }
 hmac = "0.12"
 sha2 = "0.10"
