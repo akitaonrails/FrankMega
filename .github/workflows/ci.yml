@@ -8,109 +8,56 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
-  scan_ruby:
+  check:
     runs-on: ubuntu-24.04
-
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
-        with:
-          bundler-cache: true
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
 
-      - name: Scan for common Rails security vulnerabilities using static analysis
-        run: bin/brakeman --no-pager
-      
-      - name: Scan for known security vulnerabilities in gems used
-        run: bin/bundler-audit
-      
-  outdated:
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
-        with:
-          bundler-cache: true
-
-      - name: Check for outdated dependencies
-        continue-on-error: true
-        run: bundle outdated --only-explicit
-
-  scan_js:
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install libvips
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libvips42
-
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
-        with:
-          bundler-cache: true
-
-      - name: Scan for security vulnerabilities in JavaScript dependencies
-        run: bin/importmap audit
-
-  lint:
-    runs-on: ubuntu-24.04
-    env:
-      RUBOCOP_CACHE_ROOT: tmp/rubocop
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
-        with:
-          bundler-cache: true
-
-      - name: Prepare RuboCop cache
+      - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        env:
-          DEPENDENCIES_HASH: ${{ hashFiles('.ruby-version', '**/.rubocop.yml', '**/.rubocop_todo.yml', 'Gemfile.lock') }}
         with:
-          path: ${{ env.RUBOCOP_CACHE_ROOT }}
-          key: rubocop-${{ runner.os }}-${{ env.DEPENDENCIES_HASH }}-${{ github.ref_name == github.event.repository.default_branch && github.run_id || 'default' }}
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/topcoat
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            rubocop-${{ runner.os }}-${{ env.DEPENDENCIES_HASH }}-
+            cargo-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
 
-      - name: Lint code for consistent style
-        run: bin/rubocop -f github
+      - name: Install tools
+        run: |
+          command -v topcoat >/dev/null || cargo install topcoat-cli --version 0.12.1 --locked
+          command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
 
-  test:
-    runs-on: ubuntu-24.04
+      - name: Format
+        run: |
+          cargo fmt --check
+          topcoat fmt --check
 
-    # services:
-    #  redis:
-    #    image: valkey/valkey:8
-    #    ports:
-    #      - 6379:6379
-    #    options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Lint (clippy pedantic, warnings are errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Install libvips
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libvips42
+      - name: Translations
+        run: topcoat l10n check
 
-      - name: Set up Ruby
-        uses: ruby/setup-ruby@13841a643d859a0b8166ebb0211afbf488121be4 # v1
-        with:
-          bundler-cache: true
+      - name: Test
+        # The asset bundle must exist next to the test binaries (served-asset assertions).
+        run: |
+          topcoat asset bundle
+          cargo test --locked
 
-      - name: Run tests
-        env:
-          RAILS_ENV: test
-          # RAILS_MASTER_KEY: ${{ secrets.RAILS_MASTER_KEY }}
-          # REDIS_URL: redis://localhost:6379/0
-        run: bin/rails db:test:prepare test
+      - name: Audit dependencies for known vulnerabilities
+        run: cargo audit

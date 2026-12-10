@@ -13,7 +13,6 @@ services:
     environment:
       # Required — app will not boot without these
       - SECRET_KEY_BASE=${SECRET_KEY_BASE}
-      - RAILS_MASTER_KEY=${RAILS_MASTER_KEY}
       # Required for first-run /setup until the admin account exists
       - SETUP_TOKEN=${SETUP_TOKEN}
       - HOST=${HOST}
@@ -29,7 +28,7 @@ services:
       # Storage
       - STORAGE_PATH=/rails/storage/uploads
       - USER_DISK_QUOTA_BYTES=${USER_DISK_QUOTA_BYTES:-5368709120}
-      # Thruster rejects bodies above this limit before Rails receives them.
+      # The server rejects request bodies above this limit.
       - MAX_REQUEST_BODY=1181116006
       # SMTP (optional — leave blank to disable email delivery)
       - SMTP_ADDRESS=${SMTP_ADDRESS:-localhost}

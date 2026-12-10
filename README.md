@@ -4,7 +4,9 @@ Self-hosted, security-hardened file sharing service designed for sharing files w
 
 Not intended for public-facing or large-scale deployments — the primary use case is a personal home server behind a Cloudflare Tunnel, where you control who gets an account via invite-only registration.
 
-Built with Ruby on Rails 8.1, SQLite3, Tailwind CSS. Zero external services required — no Redis, no Postgres, no S3.
+Built with Rust and the [Topcoat](https://crates.io/crates/topcoat) web framework, SQLite3, and Tailwind CSS: a single static binary in a small container. Zero external services required — no Redis, no Postgres, no S3.
+
+> FrankMega started as a Rails 8.1 app (up to v1.0.2). The Rust rewrite is a drop-in replacement: it reads the same SQLite database, upload directory, session cookies, encrypted 2FA secrets, and passkeys, so an existing install upgrades by swapping the image.
 
 ![Upload screen](docs/upload_screen.png)
 
@@ -17,19 +19,19 @@ Built with Ruby on Rails 8.1, SQLite3, Tailwind CSS. Zero external services requ
 - **TOTP 2FA** — optional authenticator app verification with QR code setup
 - **Admin panel** — manage users, invitations, files, and allowed MIME types
 - **Upload validation** — client-side file size, quota, and filename checks before upload; server-side filename sanitization strips traversal paths, control characters, and Windows reserved names
-- **Chunked large uploads** — large files are split into Cloudflare-friendly chunks in the browser, then merged server-side into a normal Active Storage file
-- **Aggressive rate limiting** — Rack::Attack throttles + automatic IP banning on suspicious behavior
-- **Cloudflare-aware** — trusts Cloudflare proxy IPs so `request.ip` returns the real client
+- **Chunked large uploads** — large files are split into Cloudflare-friendly chunks in the browser, then merged server-side into a normal stored file
+- **Aggressive rate limiting** — request throttles + automatic IP banning on suspicious behavior
+- **Cloudflare-aware** — trusts Cloudflare proxy IPs so rate limits and bans apply to the real client IP
 - **Dark mode** — toggle with system preference fallback
 - **QR codes** — generated for every download link
-- **Real-time notifications** — Turbo Streams notify uploaders when their files are downloaded
-- **Auto-cleanup** — background jobs purge expired files and bans every 15 minutes
+- **Real-time notifications** — server-sent events notify uploaders when their files are downloaded
+- **Auto-cleanup** — background tasks purge expired files every 15 minutes and expired bans hourly
 
 ## Production Deployment (Docker Compose + Cloudflare Tunnel)
 
 The recommended setup runs FrankMega behind a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) — no open ports, no self-managed TLS certificates, and Cloudflare's edge protections in front of your home server. This is an intentional part of the security model: the origin should stay private, and public traffic should arrive through Cloudflare. The included `docker-compose.yml` runs both the app and the `cloudflared` connector as a sidecar.
 
-Cloudflare plans impose a maximum request body size, commonly 100 MB on Free/Pro zones. FrankMega keeps the Cloudflare protection layer in place by chunking large uploads in the browser. Each chunk is posted below the proxy limit, stored temporarily on the server, and then merged into a normal Active Storage attachment after every chunk arrives. The final file still follows the app's usual quota, MIME type, expiration, and download-count rules.
+Cloudflare plans impose a maximum request body size, commonly 100 MB on Free/Pro zones. FrankMega keeps the Cloudflare protection layer in place by chunking large uploads in the browser. Each chunk is posted below the proxy limit, stored temporarily on the server, and then merged into a normal stored file after every chunk arrives. The final file still follows the app's usual quota, MIME type, expiration, and download-count rules.
 
 ### 1. Create a Cloudflare Tunnel
 
@@ -46,22 +48,21 @@ Cloudflare plans impose a maximum request body size, commonly 100 MB on Free/Pro
 
 ```bash
 # Secret key base
-docker run --rm ruby:3.4.13-slim ruby -e "puts SecureRandom.hex(64)"
+openssl rand -hex 64
 
-# ActiveRecord encryption keys (generates 3 keys, one per line)
-docker run --rm ruby:3.4.13-slim ruby -e "3.times { puts SecureRandom.hex(32) }"
+# Encryption keys for 2FA secrets (run 3 times: primary, deterministic, salt)
+openssl rand -hex 32
 
 # First-run setup token
-docker run --rm ruby:3.4.13-slim ruby -e "puts SecureRandom.hex(32)"
+openssl rand -hex 32
 ```
 
 ### 3. Create a `.env` file
 
-> **Important:** `RAILS_MASTER_KEY` must be the exact value from your local, git-ignored `config/master.key` (32 hex characters). Do **not** generate a new one — it must match the key that encrypted `config/credentials.yml.enc`. All other variables below are also required.
+> **Upgrading from the Rails image:** keep your existing `SECRET_KEY_BASE` and `ACTIVE_RECORD_ENCRYPTION_*` values. They sign session cookies and decrypt stored 2FA secrets; changing them logs everyone out and breaks 2FA. `RAILS_MASTER_KEY` is no longer used and can be removed.
 
 ```env
 SECRET_KEY_BASE=<generated above>
-RAILS_MASTER_KEY=<copy exact contents of config/master.key>
 # Required to access /setup on a new installation; use the generated value above.
 SETUP_TOKEN=<generated above>
 
@@ -86,7 +87,7 @@ SMTP_PASSWORD=your-app-password
 # Optional limits (defaults shown)
 SESSION_LIFETIME_HOURS=720
 MAX_ACTIVE_FILES_PER_USER=1000
-# Set in the image to 1181116006 bytes (~1.1 GiB); override only if needed.
+# Enforced by the server (~1.1 GiB); override only if needed.
 MAX_REQUEST_BODY=1181116006
 
 # Required when using docker-compose.prod.yml. Use the reviewed release image digest.
@@ -128,49 +129,52 @@ The app automatically trusts [Cloudflare IP ranges](https://www.cloudflare.com/i
 
 ### Prerequisites
 
-- Ruby 3.4.13 (use [mise](https://mise.jdx.dev/), rbenv, or asdf)
-- Bundler
+- Rust 1.99+ (`rustup`)
+- [`topcoat-cli`](https://crates.io/crates/topcoat-cli) 0.12.1 for template formatting and translation checks: `cargo install topcoat-cli --version 0.12.1 --locked`
+
+The Tailwind CLI is downloaded (checksum-verified) by `build.rs` on the first build.
 
 ### Setup
 
 ```bash
-bundle install
-rails db:prepare
-rails db:seed        # seeds default allowed MIME types
-bin/dev              # starts Rails server + Tailwind watcher on port 3000
+topcoat asset bundle # builds and writes the CSS/JS bundle to target/debug/assets
+cargo run            # creates storage/development.sqlite3, seeds MIME types, serves on :3000
 ```
 
-`bin/dev` uses foreman to run both the Rails server and the Tailwind CSS watcher.
+Re-run `topcoat asset bundle` after changing `frontend/` or any template classes; the server serves the bundle found next to its executable.
+
+The schema and default MIME types are created automatically on startup. Visit `/setup` to create the admin account.
 
 ### Security settings in development
 
-Rate limits are 10x more lenient and IP banning is disabled by default. See `config/initializers/security.rb` to adjust:
+Rate limits are 10x more lenient and IP banning is disabled by default. Each setting can be overridden with an environment variable (see `src/config.rs`):
 
-| Setting                     | Production | Development |
-|-----------------------------|------------|-------------|
-| Rate limit multiplier       | 1x         | 10x         |
-| Ban duration                | 1 hour     | 1 minute    |
-| IP banning enabled          | yes        | no          |
-| Invalid hash attempts limit | 3          | 10          |
-| Minimum password length     | 12 chars   | 12 chars    |
+| Setting                     | Production | Development | Variable                    |
+|-----------------------------|------------|-------------|-----------------------------|
+| Rate limit multiplier       | 1x         | 10x         | `RATE_LIMIT_MULTIPLIER`     |
+| Ban duration                | 1 hour     | 1 minute    | `BAN_DURATION_SECONDS`      |
+| IP banning enabled          | yes        | no          | `ENABLE_BANNING`            |
+| Invalid hash attempts limit | 3          | 10          | `MAX_INVALID_HASH_ATTEMPTS` |
+| Minimum password length     | 12 chars   | 12 chars    |                             |
 
 ## Running Tests
 
 ```bash
-bundle exec rails test                 # full test suite
-bundle exec rails test test/models     # model tests only
-bundle exec rails test test/controllers/downloads_controller_test.rb  # single file
+topcoat asset bundle && cargo test          # unit + integration tests (some assert served assets)
+cargo test --test phase4_admin              # one integration file
+cargo llvm-cov --summary-only               # line coverage
 ```
 
 ### Linters and security checks
 
 ```bash
-bundle exec rubocop                    # style (rubocop-rails-omakase)
-bundle exec brakeman --no-pager        # static security analysis
-bundle exec bundler-audit check        # vulnerable gem detection
+cargo fmt --check && topcoat fmt --check    # formatting (Rust + view! templates)
+cargo clippy --all-targets -- -D warnings   # clippy, pedantic enabled in Cargo.toml
+topcoat l10n check                          # en / pt-BR translation keys
+cargo audit                                 # vulnerable crate detection
 ```
 
-All four checks run automatically via [Lefthook](https://github.com/evilmartians/lefthook) git hooks — rubocop, brakeman, and bundler-audit on pre-commit, full test suite on pre-push.
+CI runs all of these on every pull request.
 
 ## License
 

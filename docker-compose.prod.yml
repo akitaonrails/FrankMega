@@ -17,7 +17,7 @@ services:
     env_file:
       - .env.production
     environment:
-      # Preserve the image's secure default when the sample env file leaves this blank.
+      # Keep the secure default when the sample env file leaves this blank.
       - MAX_REQUEST_BODY=${MAX_REQUEST_BODY:-1181116006}
     logging:
       driver: json-file

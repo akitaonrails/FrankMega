@@ -4,331 +4,157 @@
 
 Security-hardened, self-hosted file sharing service. Users upload files, get time-limited shareable links with download counters. Deployed as a Docker container behind Cloudflare Tunnel at `frankmega.example.com`.
 
-**Stack:** Ruby 3.4.13, Rails 8.1.2, SQLite3, Tailwind CSS v4, Propshaft, Importmap, Solid Queue/Cache/Cable, Puma + Thruster.
+**Stack:** Rust (edition 2024, MSRV 1.99), [Topcoat](https://crates.io/crates/topcoat) 0.12.1 (router, `view!` templates, Fluent l10n, multipart, SSE, mail), sqlx + SQLite3, Tailwind CSS v4 (built by `build.rs`), tokio.
+
+The app was rewritten from Rails 8.1 (up to v1.0.2). It is a **drop-in replacement** for the Rails container and must stay byte-compatible with existing installs:
+- Same SQLite schema (`src/db/schema.rs`, including `schema_migrations` / `ar_internal_metadata`).
+- Active Storage blob layout: `<storage>/<key[0..2]>/<key[2..4]>/<key>`, 28-char base36 keys, base64 MD5 checksums.
+- Rails signed/encrypted session cookies (`src/crypto/rails_verifier.rs`), ActiveRecord Encryption for `otp_secret` (`src/crypto/ar_encryption.rs`), bcrypt password digests, WebAuthn credentials.
+- Same env vars, UID/GID 1000, port 80, `/rails/storage` volume layout.
 
 ## Commands
 
 ```bash
-# IMPORTANT: All bundle commands require this env var (read-only ~/.bundle workaround)
-export BUNDLE_USER_HOME=/tmp/bundler_home
-
-# Run tests
-bundle exec rails test
-
-# Run linters
-bundle exec rubocop
-bundle exec brakeman --no-pager --quiet
-bundle exec bundler-audit check
-
-# Start dev server
-bin/dev
-
-# Compile Tailwind manually
-bundle exec rails tailwindcss:build
-
-# Database
-bundle exec rails db:migrate
-bundle exec rails db:seed         # Seeds AllowedMimeType defaults
-RAILS_ENV=test bundle exec rails db:migrate
-
-# Docker
-docker compose build
-docker compose up
+topcoat asset bundle                        # build + write CSS/JS bundle to target/debug/assets (needed to serve assets)
+cargo run                                   # dev server on :3000 (storage/development.sqlite3)
+cargo test                                  # unit + integration tests (run `topcoat asset bundle` first)
+cargo fmt && topcoat fmt                    # format Rust + view! templates
+cargo clippy --all-targets -- -D warnings   # pedantic is on via [lints.clippy] in Cargo.toml
+topcoat l10n check                          # en / pt-BR keys in l10n/*.ftl
+cargo audit                                 # vulnerable crates
+cargo llvm-cov --summary-only               # coverage
+docker compose build && docker compose up   # container
+bin/deploy                                  # build, push, digest-pin, and roll out to the homelab
 ```
 
 ## Architecture
 
-### Database
+```
+src/
+  main.rs            # binds BIND_ADDR:PORT, spawns jobs, topcoat::serve (never topcoat::start)
+  lib.rs             # AppState + build_router (layer stack)
+  config.rs          # every env var, with prod/dev/test defaults
+  routes.rs          # route registration + shared helpers (record_not_found, bad_request, ...)
+  routes/*.rs        # one module per Rails controller; admin.rs = Admin::* namespace
+  middleware/*.rs    # security layers
+  db/*.rs            # sqlx queries per table; validations return Rails-ordered messages
+  services/*.rs      # storage disk, chunked uploads, MIME sniffing, filename sanitizer, mailer, notifications, webauthn
+  crypto/*.rs        # Rails-compatible cookies, AR encryption, passwords, TOTP, tokens
+  jobs.rs            # recurring background tasks (tokio intervals)
+  ui.rs, ui/         # shared view components (app_shell, flash, forms, badges)
+  i18n.rs            # t! helpers, Rails-compatible number/size formatting
+frontend/js/app.js   # ALL client-side behavior (vanilla JS, no framework)
+                     # served from the `topcoat asset bundle` output (assets/ next to the binary)
+frontend/styles/     # Tailwind input + light/dark theme tokens
+l10n/{en,pt-BR}.ftl  # translations (APP_LOCALE selects)
+public/              # static error pages + icons, embedded with include_str!/include_bytes!
+tests/               # integration tests (tests/common/mod.rs = TestHarness/TestClient)
+```
 
-SQLite3 with separate databases in production for app, cache, queue, and cable (see `config/database.yml`). All databases live in `storage/`.
+### Layer stack (outermost first)
 
-### Authentication
+`RedactedLog` → `HostAndSsl` → `RateLimit` → `BrowserGate` → `SecurityHeaders` → `SessionCsrf` → routes.
 
-Built on Rails 8 built-in auth generator (`app/controllers/concerns/authentication.rb`). Every controller inherits `Authentication` through `ApplicationController`. Key methods:
+- `RedactedLog` never logs capability URLs (`/d/:hash`, `/register/:code`, password tokens); `/up` is fast-pathed.
+- `RateLimit` holds throttles, the IP ban cache, and invalid-hash counters. Cloudflare proxy IPs are trusted for the real client IP.
+- `SessionCsrf` loads the session cookie, flash, and `_method` override, and verifies CSRF on every non-GET. The only deferral is header-less multipart `POST /uploads`: that handler must verify the `authenticity_token` field **before** reading file bytes.
+- `MethodNotAllowed` falls back to the Rails catch-all (`route_not_found`); 5xx errors render `public/500.html`.
 
-- `current_user` - returns the logged-in User or nil
-- `authenticated?` - helper method available in views
-- `allow_unauthenticated_access` - class method to skip auth on specific actions
-- `start_new_session_for(user)` - creates session record and sets signed cookie
-- `require_admin` - redirects non-admin users
+### Authentication / authorization
 
-Auth flow: password login -> optional 2FA challenge -> session cookie. Banned users are rejected at `resume_session` level.
+- `require_user(cx)` / `require_admin(cx)` in `middleware`. Non-admins get alert "Not authorized." and a redirect to `/`.
+- Flow: password → optional TOTP or passkey challenge → session row + signed cookie. Banned users are rejected on session resume.
+- Admin mutations that remove access (ban, delete, reset password) must call `state.notifications.disconnect_user(id)` so open SSE streams close.
 
-### Authorization
+### Storage, uploads, downloads
 
-Two roles: `"admin"` and `"user"`. Check with `current_user.admin?`. Admin controllers inherit from `Admin::ApplicationController` which enforces `require_admin` as a `before_action`.
+- Max upload 1 GB (`MAX_UPLOAD_SIZE_BYTES`); per-user quota `USER_DISK_QUOTA_BYTES` (per-user override in the admin panel).
+- Uploads are streamed to disk (never buffered); MIME type is sniffed from content and checked against `allowed_mime_types`.
+- Chunked uploads (`/uploads/chunked/*`) keep Cloudflare's 100 MB body limit; chunks live in `TMP_CHUNK_DIR` and are concatenated straight into the blob.
+- Download counters are incremented atomically in SQL; don't read-modify-write.
 
-### File Storage
+### Background jobs (`src/jobs.rs`)
 
-Active Storage with local disk backend. Production storage path configurable via `STORAGE_PATH` env var (defaults to `storage/uploads`). Max upload size: **1 GB**. Allowed MIME types managed via `AllowedMimeType` model (admin-configurable).
-
-### Background Jobs
-
-Solid Queue (no Redis). Recurring jobs configured in `config/recurring.yml`:
-- `CleanupExpiredFilesJob` - every 15 minutes
-- `CleanupExpiredBansJob` - every hour
-
-All jobs use `queue_as :default`.
+Cleanup of expired files (15 min), expired bans (1 h), and stale chunked uploads (1 h). Invalid-hash access counting and auto-banning run as spawned tasks.
 
 ### Real-time
 
-Turbo Streams via Action Cable (Solid Cable). Download notifications broadcast to user-specific channels: `"user_#{user_id}_notifications"`.
+`GET /notifications/stream` is an SSE stream fed by `NotificationHub` (download events with rendered card/toast HTML, and a `disconnect` event). The session is revalidated every 30 s.
 
 ## Coding Conventions
 
-### Models
+### Rails parity
 
-Follow this ordering within model files:
-
-```ruby
-class ModelName < ApplicationRecord
-  # 1. Associations
-  belongs_to / has_many / has_one_attached
-
-  # 2. Encryption
-  encrypts :field_name
-
-  # 3. Normalizations
-  normalizes :field, with: -> ...
-
-  # 4. Validations
-  validates :field, presence: true, ...
-  validate :custom_validation, on: :create
-
-  # 5. Callbacks
-  before_validation :method, on: :create
-
-  # 6. Scopes
-  scope :active, -> { where(...) }
-
-  # 7. Public instance methods
-  def active?
-  end
-
-  # 8. Private methods
-  private
-  def generate_something
-  end
-end
-```
-
-Key patterns:
-- Use `SecureRandom.urlsafe_base64` for tokens/hashes (16 bytes for invitation codes, 24 bytes for download hashes)
-- Use `Time.current` (never `Time.now`) for all time comparisons
-- Define both scope and instance method for status checks (e.g., `scope :active` and `def active?`)
-- Sensitive fields use `encrypts` (ActiveRecord Encryption) - currently `otp_secret` on User
-- State-changing methods end with `!` when using `update!` (e.g., `ban!`, `redeem!`, `enable_otp!`)
-- Boolean columns always have `default: false, null: false` in migrations
-- Required string/integer columns use `null: false` in migrations
-- Add database indexes for columns used in lookups (unique constraints, foreign keys, `expires_at`)
-
-### Controllers
-
-```ruby
-class SomeController < ApplicationController
-  # 1. Auth configuration
-  allow_unauthenticated_access only: %i[show create]
-
-  # 2. Before actions
-  before_action :find_resource
-
-  # 3. Actions (new, create, show, edit, update, destroy order)
-  def show
-  end
-
-  # 4. Private methods
-  private
-  def find_resource
-  end
-
-  def resource_params
-    params.require(:model).permit(:field1, :field2)
-  end
-end
-```
-
-Key patterns:
-- Scope queries to `current_user` for data isolation: `current_user.shared_files.find(params[:id])`
-- Use `if/elsif/else` blocks instead of early `return` + `render` (rubocop enforces no redundant returns)
-- Public endpoints use `allow_unauthenticated_access`
-- Admin controllers inherit `Admin::ApplicationController` (not `ApplicationController` directly)
-- Admin namespace: `module Admin; class FooController < Admin::ApplicationController`
-- Strong parameters: always use `params.require(:model).permit(...)` - never `params.permit` at top level
-- Use `status: :unprocessable_entity` when re-rendering forms on validation failure
-- Use `status: :see_other` on destroy redirects
-- Background work goes in jobs, not inline in controllers
+Status codes, redirects, flash text, validation messages (and their order), HTML structure, and the `button_to` / form markup match the Rails app. When changing behavior, check the existing integration tests; they pin this parity.
+- Missing records → `record_not_found()` (the `public/404.html` page). Unknown routes → `plain_not_found()` via the catch-all.
+- Missing required param groups → `bad_request()` (400).
+- Validation failures re-render with `422`; destroys redirect `302`, as in the Rails app.
 
 ### Routes
 
-- Public download URLs use short paths: `/d/:hash`
-- Admin routes namespaced under `/admin`
-- Setup route uses constraint: `constraints(-> { User.count.zero? })`
-- Catch-all route at the bottom for 404s (excludes `/rails/` paths)
-- Custom member actions use `post` (ban, unban, reset_password)
+- One `#[route(METHOD "/path")]` fn per action; register it in `src/routes.rs` **before** the fallback routes.
+- Path params via `path_param!(name)` (accessor returns `&str`); parse ids with a guard and treat parse failures as not found.
+- Scope queries to the current user (`shared_files::find_by_id_for_user(...)`). Never expose internal ids in public URLs: use `download_hash` / invitation `code`.
+- Handlers read form data through `UrlForm` / `Multipart`; never trust client-provided content types or filenames (sanitize with `filename_sanitizer`).
 
 ### Views
 
-Tailwind CSS v4 with custom theme variables. All views use these conventions:
+- `view!` templates with `#[component]` fns. Run `topcoat fmt` after editing.
+- Text comes from `t!(key)` (add keys to **both** `l10n/en.ftl` and `l10n/pt-BR.ftl`). Form labels copied from Rails stay hard-coded English.
+- Tailwind tokens: `primary` / `primary-hover`, `surface`, `dark-bg`, `dark-surface`, `success`, `warning`, `danger`, plus `dark:` variants. Reuse the class constants in `ui/components.rs` (`INPUT_CLASS`, `LABEL_CLASS`, ...).
+- Flash banners render inline per page (`flash_banners`), not in the layout.
 
-**Color tokens** (defined in `app/assets/tailwind/application.css`):
-- `primary` / `primary-hover` - Bold red (hsl(0 85% 50%))
-- `surface` - Light background
-- `dark-bg` / `dark-surface` - Dark mode backgrounds
-- `success`, `warning`, `danger` - Status colors
+### JavaScript
 
-**Dark mode:** Uses `dark:` variant classes. Toggled via `dark` class on `<html>`. Persisted in `localStorage`.
+All interactivity lives in `frontend/js/app.js` (theme toggle, upload drag-and-drop + chunking, clipboard, toasts, SSE, WebAuthn). Fetch requests send the CSRF token from `meta[name='csrf-token']` as `X-CSRF-Token`. No npm dependencies.
 
-**Layout patterns:**
-- Full-page centered forms: `min-h-screen flex items-center justify-center` wrapper with `max-w-md` card
-- Dashboard/content pages: `max-w-4xl mx-auto py-8`
-- Cards: `bg-white dark:bg-dark-surface rounded-2xl shadow-xl p-8`
-- Form inputs: `w-full px-4 py-3 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-800 dark:text-white focus:ring-2 focus:ring-primary focus:border-transparent`
-- Primary buttons: `py-3 px-4 bg-primary hover:bg-primary-hover text-white font-semibold rounded-lg transition-colors cursor-pointer`
-- Status badges: `inline-flex items-center px-2 py-1 rounded-full text-xs font-medium` with color variants
+### Database
 
-**Partials:**
-- `shared/_form_errors.html.erb` - Reusable error display, pass `resource:` local
-- `shared/_navbar.html.erb` - Main nav, only rendered when `authenticated?`
-- `shared/_download_toast.html.erb` - Turbo Stream toast notification
-- `uploads/_shared_file.html.erb` - File card used in dashboard and Turbo Stream updates
-
-**Flash messages:** Render inline in each page (not in layout). Use `flash[:alert]` for errors, `flash[:notice]` for success. Style with red/green backgrounds respectively.
-
-**Turbo:** Dashboard subscribes to `turbo_stream_from "user_#{current_user.id}_notifications"`. Toast notifications append to `#toast_notifications` div.
-
-### JavaScript (Stimulus)
-
-Controllers live in `app/javascript/controllers/`. Naming: `*_controller.js` with snake_case filenames. Registered automatically via eager loading (`stimulus-loading.js`).
-
-Existing controllers:
-- `theme_controller.js` - Dark mode toggle, `localStorage` persistence
-- `upload_controller.js` - Drag-and-drop zone, file preview, size formatting, client-side file/quota/filename validation
-- `clipboard_controller.js` - Copy text to clipboard
-- `notification_controller.js` - Auto-dismissing toast notifications
-- `webauthn_controller.js` - Passkey registration and authentication
-
-Conventions:
-- Use `static targets = [...]` and `static values = { ... }`
-- Use `data-controller`, `data-action`, `data-*-target` attributes in HTML
-- No external JS dependencies via npm - use importmap CDN pins or vendor JS
-- Fetch API for async requests (not jQuery/axios)
-- Always include CSRF token from `meta[name='csrf-token']` in fetch requests
+- Keep the schema identical to the Rails one; do not add tables or columns without a migration story for existing installs.
+- Timestamps: `SqliteTimestamp` (Rails' `YYYY-MM-DD HH:MM:SS.ffffff` UTC format). Use `SqliteTimestamp::now()`.
+- Multi-step writes go in a transaction (`BEGIN IMMEDIATE` where races matter: quotas, last-admin checks, counters).
+- Tokens: `crypto::tokens` (urlsafe base64, 16 bytes for invitation codes, 24 bytes for download hashes).
 
 ### Tests
 
-**Framework:** Minitest + FactoryBot + Shoulda Matchers + SimpleCov
+- Unit tests live next to the code (`#[cfg(test)] mod tests`). Integration tests use `tests/common/mod.rs` (`TestHarness::new()`, `h.client(ip)`, `login`, `post_form`, `post_multipart`, `delete_with_csrf`).
+- Each feature tests: the happy path, validation errors, auth (logged out → `/session/new`, non-admin → `/`), not-found ids, and edge cases (expired, exhausted, banned, last admin).
+- Use a distinct client IP per test client to stay clear of rate limits.
 
-**Directory structure:**
-```
-test/
-  controllers/        # Integration tests (ActionDispatch::IntegrationTest)
-    admin/            # Admin controller tests
-  models/             # Unit tests (ActiveSupport::TestCase)
-  jobs/               # Job tests (ActiveJob::TestCase)
-  factories/          # FactoryBot factory definitions
-  fixtures/files/     # Test file attachments
-```
-
-**Factory conventions:**
-- One factory per model in `test/factories/model_name.rb` (pluralized)
-- Use `Faker` for unique values (emails, IPs, user agents)
-- Define traits for common states: `:admin`, `:banned`, `:expired`, `:exhausted`, `:with_otp`
-- For ActiveStorage attachments, use `after(:build)` to attach `StringIO` content
-- Use `association :user` (not inline `create(:user)`) for belongs_to
-
-**Test conventions:**
-- Use `build(:model)` for validation tests that don't need persistence
-- Use `create(:model)` when database state is needed
-- Controller tests: always log in first in `setup` block: `post session_path, params: { email_address: ..., password: ... }`
-- Test descriptions: `test "descriptive behavior statement" do`
-- Use `assert` / `assert_not` (not `refute`)
-- Use `assert_response :success`, `assert_redirected_to`, `assert_difference`
-- Test both happy paths and error paths (invalid params, unauthorized access, expired records)
-- Tests run in parallel with processes (not threads)
-
-**What every new feature must test:**
-1. Model validations (presence, uniqueness, ranges)
-2. Model scopes return correct records
-3. Controller actions with valid and invalid params
-4. Authorization (unauthenticated users redirected, non-admins blocked from admin)
-5. Edge cases (expired records, exhausted limits, banned users)
-
-### Migrations
-
-- Always set `null: false` on required columns
-- Always set `default:` on boolean columns
-- Add `unique: true` indexes on lookup columns (codes, hashes, email)
-- Add regular indexes on foreign keys and `expires_at` columns
-- Use `bigint` for `file_size` (files can be > 2GB in metadata)
-- Foreign keys referencing users: `foreign_key: { to_table: :users }` when column name differs from convention
-
-### Jobs
-
-```ruby
-class SomeJob < ApplicationJob
-  queue_as :default
-
-  def perform(arg)
-    # Guard clause for deleted records
-    record = Model.find_by(id: arg)
-    return unless record
-    # ... work
-  end
-end
-```
-
-- Always use `find_by` with guard clause (records may be deleted between enqueue and perform)
-- Read security settings from `Rails.application.config.x.security`
-- Use `Rails.cache.increment` for counting/tracking (with `expires_in:`)
-
-### Security
-
-**Rate limiting:** Rack::Attack (see `config/initializers/rack_attack.rb`). Limits scale by `config.x.security.rate_limit_multiplier` (10x in dev, 1x in prod).
-
-**IP banning:** `Ban` model with expiring records. Banning is disabled in development (`config.x.security.enable_banning = false`). Invalid hash access triggers `InvalidHashAccessJob` which counts attempts and auto-bans.
-
-**Headers:** `secure_headers` gem configures CSP, HSTS, X-Frame-Options, etc. CSP allows `'self'` for scripts and `'unsafe-inline'` for styles (Tailwind requirement).
-
-**Cookies:** Secure, HttpOnly, SameSite=Lax. Session cookie is signed and permanent.
-
-**Filename sanitization:** `UploadsController#sanitize_filename` strips control characters (0x00-0x1F, 0x7F), Windows-unsafe chars (`:*?"<>|`), leading dots, and collapses whitespace. Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) are prefixed with `_`. Filenames are truncated to 255 bytes preserving extension via `truncate_filename`. `SharedFile` also validates `original_filename` length at the model level. Client-side validation in `upload_controller.js` checks file size, storage quota, and filename before upload starts.
-
-**Cloudflare:** Trusted proxy IPs configured manually in `config/initializers/cloudflare.rb` (the `cloudflare-rails` gem is incompatible with Rails 8.1).
+## Security
 
 **Never do:**
-- Expose internal IDs in public URLs (use `download_hash` instead)
-- Allow user-supplied HTML rendering without sanitization
-- Add `'unsafe-eval'` to CSP
-- Skip CSRF protection
-- Use `params` directly without strong parameters
-- Store secrets in code (use ENV vars or Rails credentials)
+- Expose internal ids in public URLs.
+- Add `'unsafe-eval'` to the CSP, or enable Topcoat's `topcoat-runtime` feature (its `$(...)` expressions compile via `new Function` in the browser).
+- Skip or weaken CSRF verification, or read multipart file bytes before the token is verified.
+- Render user-supplied HTML without escaping (`view!` escapes by default; avoid raw HTML helpers for user data).
+- Log capability URLs, passwords, tokens, or secrets.
+- Store secrets in code: use env vars.
 
-### Environment Variables
+## Environment Variables
 
 Required in production:
 ```
-SECRET_KEY_BASE
-RAILS_MASTER_KEY
-HOST                                        # e.g., frankmega.example.com
-WEBAUTHN_ORIGIN                             # e.g., https://frankmega.example.com
-WEBAUTHN_RP_ID                              # e.g., frankmega.example.com
-ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY
+SECRET_KEY_BASE                              # signs session cookies (keep the Rails value when upgrading)
+HOST                                         # e.g., frankmega.example.com
+WEBAUTHN_ORIGIN                              # e.g., https://frankmega.example.com
+WEBAUTHN_RP_ID                               # e.g., frankmega.example.com
+ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY         # decrypt stored TOTP secrets (keep the Rails values)
 ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY
 ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT
-STORAGE_PATH                                # Docker volume mount path
-SMTP_ADDRESS, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD
+SETUP_TOKEN                                  # first-run /setup
+STORAGE_PATH                                 # /rails/storage/uploads in the image
+SMTP_ADDRESS, SMTP_PORT, SMTP_USERNAME, SMTP_PASSWORD   # optional
 ```
+See `src/config.rs` for optional tuning variables (rate limits, quotas, TTLs, `MAX_REQUEST_BODY`, `APP_LOCALE`, `FORCE_SSL`).
 
 ## Pre-Commit Checklist
 
-Before committing any code, verify:
-
-1. `bundle exec rails test` - all tests pass, zero failures
-2. `bundle exec rubocop` - zero offenses
-3. `bundle exec brakeman --no-pager --quiet` - no new warnings (existing mass assignment warning in admin is intentional)
-4. `bundle exec bundler-audit check` - no vulnerable gems
-5. New models have factory + model tests
-6. New controllers have integration tests covering auth, happy path, and error cases
-7. New migrations set appropriate `null:`, `default:`, and indexes
-8. Views use existing Tailwind tokens (`primary`, `dark-bg`, etc.) - not raw color values
-9. Sensitive data uses `encrypts` or ENV vars - never hardcoded
+1. `cargo fmt --check && topcoat fmt --check`
+2. `cargo clippy --all-targets -- -D warnings`: zero warnings (pedantic)
+3. `cargo test`: all pass
+4. `topcoat l10n check`: zero errors; new keys exist in both locales
+5. `cargo audit`: no vulnerable crates
+6. New routes have integration tests covering auth, the happy path, and error cases
+7. Views use the theme tokens, not raw colors (Rails-parity badge colors excepted)
+8. No secrets in code
