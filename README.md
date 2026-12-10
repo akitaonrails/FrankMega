@@ -6,7 +6,9 @@ Not intended for public-facing or large-scale deployments — the primary use ca
 
 Built with Rust and the [Topcoat](https://crates.io/crates/topcoat) web framework, SQLite3, and Tailwind CSS: a single static binary in a small container. Zero external services required — no Redis, no Postgres, no S3.
 
-> FrankMega started as a Rails 8.1 app (up to v1.0.2). The Rust rewrite is a drop-in replacement: it reads the same SQLite database, upload directory, session cookies, encrypted 2FA secrets, and passkeys, so an existing install upgrades by swapping the image.
+> FrankMega started as a Rails 8.1 app (up to v1.0.2). v2 is a Rust rewrite and a drop-in replacement: it reads the same SQLite database, upload directory, session cookies, encrypted 2FA secrets, and passkeys, so an existing install upgrades by swapping the image.
+
+Compared with the Rails version on the same host, v2 has a 100 MiB image (was 689 MiB), boots in 0.25 s (was 2.9 s), idles at 5 MiB of memory (was 120 MiB), and serves the logged-in dashboard about 10× faster under concurrency. See [docs/RAILS_TO_RUST.md](docs/RAILS_TO_RUST.md) for the full comparison, the architecture mapping, and the upgrade notes.
 
 ![Upload screen](docs/upload_screen.png)
 
@@ -119,11 +121,32 @@ The pre-built image is available at [`akitaonrails/frankmega`](https://hub.docke
 
 On first visit to `https://frankmega.yourdomain.com`, you'll be prompted to create the admin account.
 
-Data is persisted in two Docker volumes: `uploads` (files) and `db_data` (SQLite databases).
+Data is persisted in two Docker volumes: `uploads` (files) and `db_data` (the SQLite database, `production.sqlite3`). Leftover `production_cache`/`queue`/`cable` databases from the Rails version are no longer used.
 
 The app automatically trusts [Cloudflare IP ranges](https://www.cloudflare.com/ips/) so that rate limiting and IP banning work against real client IPs, not Cloudflare's.
 
 > **Local testing without Cloudflare:** The web container also exposes port 3100 for direct access (`http://localhost:3100`). Set `FORCE_SSL=false` in your `.env` if testing locally without TLS.
+
+## Project Layout
+
+```
+src/
+  main.rs, lib.rs      # entry point, AppState, router + security layer stack
+  config.rs            # every environment variable and its defaults
+  routes/              # one module per area (uploads, downloads, sessions, admin, ...)
+  middleware/          # logging, host/SSL, rate limiting + bans, browser gate, headers, session/CSRF
+  db/                  # SQLite queries and validations (schema in db/schema.rs)
+  services/            # file storage, chunked uploads, MIME sniffing, filename sanitizer, mail, SSE hub, WebAuthn
+  crypto/              # Rails-compatible cookies, ActiveRecord Encryption, passwords, TOTP, tokens
+  jobs.rs              # recurring cleanup tasks
+  ui.rs, ui/           # shared view components
+frontend/              # app.js (all client-side behaviour) + Tailwind styles
+l10n/                  # en and pt-BR translations (Fluent)
+public/                # static error pages and icons (embedded in the binary)
+tests/                 # integration tests against the full router
+```
+
+Requests pass through a fixed layer stack before reaching a route: request-log redaction, host/SSL enforcement, rate limiting and IP bans, browser gate, security headers (strict CSP), then session/CSRF. `CLAUDE.md` describes the conventions in more detail.
 
 ## Local Development
 
@@ -162,7 +185,8 @@ Rate limits are 10x more lenient and IP banning is disabled by default. Each set
 ```bash
 topcoat asset bundle && cargo test          # unit + integration tests (some assert served assets)
 cargo test --test phase4_admin              # one integration file
-cargo llvm-cov --summary-only               # line coverage
+# line coverage (the asset bundle must come from the instrumented build)
+source <(cargo llvm-cov show-env --export-prefix) && topcoat asset bundle && cargo test && cargo llvm-cov report --summary-only
 ```
 
 ### Linters and security checks

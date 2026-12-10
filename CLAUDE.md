@@ -12,6 +12,8 @@ The app was rewritten from Rails 8.1 (up to v1.0.2). It is a **drop-in replaceme
 - Rails signed/encrypted session cookies (`src/crypto/rails_verifier.rs`), ActiveRecord Encryption for `otp_secret` (`src/crypto/ar_encryption.rs`), bcrypt password digests, WebAuthn credentials.
 - Same env vars, UID/GID 1000, port 80, `/rails/storage` volume layout.
 
+`docs/RAILS_TO_RUST.md` records the v1→v2 comparison, the architecture mapping and the upgrade path.
+
 ## Commands
 
 ```bash
