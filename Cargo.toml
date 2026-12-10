@@ -41,10 +41,10 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-jiff = { version = "0.2", features = ["serde"] }
-bcrypt = "0.17"
+jiff = { version = "1", features = ["serde"] }
+bcrypt = "0.19"
 totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 webauthn-rs = { version = "0.6.3", features = [
     "danger-credential-internals",
     "danger-allow-state-serialisation",
@@ -52,16 +52,16 @@ webauthn-rs = { version = "0.6.3", features = [
 webauthn-rs-core = "0.6.3"
 webauthn-rs-proto = "0.6.3"
 serde_cbor_2 = "0.13"
-aes-gcm = "0.10"
-pbkdf2 = { version = "0.12", features = ["hmac"] }
-hmac = "0.12"
-sha2 = "0.10"
-sha1 = "0.10"
-md-5 = "0.10"
+aes-gcm = "0.11"
+pbkdf2 = { version = "0.13", features = ["hmac"] }
+hmac = "0.13"
+sha2 = "0.11"
+sha1 = "0.11"
+md-5 = "0.11"
 flate2 = "1.1"
 base64 = "0.22"
 subtle = "2.6"
-rand = "0.8"
+rand = "0.10"
 infer = "0.19"
 mime_guess = "2"
 ipnet = "2"

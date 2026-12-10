@@ -1,10 +1,10 @@
 use std::io::{Read, Write};
 
-use aes_gcm::{AeadInPlace, Aes256Gcm, KeyInit, Nonce, Tag};
+use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -74,13 +74,13 @@ impl ArEncryptor {
         };
 
         let mut iv = [0_u8; 12];
-        rand::thread_rng().fill_bytes(&mut iv);
+        rand::rng().fill_bytes(&mut iv);
 
         let cipher = Aes256Gcm::new_from_slice(&self.derived_key)
             .map_err(|e| AppError::Crypto(format!("invalid AES-256 key: {e}")))?;
 
         let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut buffer)
+            .encrypt_inout_detached(&Nonce::from(iv), b"", buffer.as_mut_slice().into())
             .map_err(|_| AppError::Crypto("AES-256-GCM encryption failed".to_owned()))?;
 
         let envelope = ArEnvelope {
@@ -127,11 +127,13 @@ impl ArEncryptor {
             .map_err(|e| AppError::Crypto(format!("invalid AES-256 key: {e}")))?;
 
         cipher
-            .decrypt_in_place_detached(
-                Nonce::from_slice(&iv),
+            .decrypt_inout_detached(
+                &Nonce::try_from(iv.as_slice())
+                    .map_err(|_| AppError::Crypto("invalid AES-256-GCM IV".to_owned()))?,
                 b"",
-                &mut buffer,
-                Tag::from_slice(&at),
+                buffer.as_mut_slice().into(),
+                &Tag::try_from(at.as_slice())
+                    .map_err(|_| AppError::Crypto("invalid AES-256-GCM tag".to_owned()))?,
             )
             .map_err(|_| AppError::Crypto("AES-256-GCM authentication tag mismatch".to_owned()))?;
 
@@ -326,7 +328,7 @@ mod tests {
         let mut buf = data.to_vec();
         let cipher = Aes256Gcm::new_from_slice(e.derived_key()).unwrap();
         let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut buf)
+            .encrypt_inout_detached(&Nonce::from(iv), b"", buf.as_mut_slice().into())
             .unwrap();
         envelope(
             &STANDARD.encode(&buf),

@@ -52,7 +52,7 @@ impl SqliteTimestamp {
 
     /// Formats as `"YYYY-MM-DD HH:MM:SS.ffffff"` in UTC.
     pub fn format_sqlite(self) -> String {
-        let zdt = self.0.to_zoned(jiff::tz::TimeZone::UTC);
+        let zdt = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let dt = zdt.datetime();
         let micros = dt.subsec_nanosecond() / 1_000;
         format!(
@@ -69,7 +69,7 @@ impl SqliteTimestamp {
 
     /// Formats as `"%Y-%m-%d %H:%M UTC"` (used in `admin/shared_files/show`).
     pub fn format_human_utc(self) -> String {
-        let zdt = self.0.to_zoned(jiff::tz::TimeZone::UTC);
+        let zdt = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let dt = zdt.datetime();
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02} UTC",
@@ -83,7 +83,7 @@ impl SqliteTimestamp {
 
     /// Formats as `"%Y-%m-%dT%H:%M"` (used for `<input type="datetime-local">` defaults).
     pub fn format_datetime_local(self) -> String {
-        let zdt = self.0.to_zoned(jiff::tz::TimeZone::UTC);
+        let zdt = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let dt = zdt.datetime();
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}",

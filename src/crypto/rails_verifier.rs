@@ -2,7 +2,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use jiff::{SignedDuration, Timestamp};
 use pbkdf2::pbkdf2_hmac;
 use serde::{Deserialize, Serialize};
@@ -333,7 +333,7 @@ pub fn verify_password_reset_token(
 
 fn format_iso8601_millis(ts: Timestamp) -> String {
     // Format UTC timestamp as "YYYY-MM-DDTHH:MM:SS.mmmZ" matching Rails Time#iso8601(3)
-    let zdt = ts.to_zoned(jiff::tz::TimeZone::UTC);
+    let zdt = ts.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let dt = zdt.datetime();
     let millis = dt.subsec_nanosecond() / 1_000_000;
     format!(

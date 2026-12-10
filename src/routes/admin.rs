@@ -406,7 +406,10 @@ fn parse_datetime_local(raw: &str) -> Option<SqliteTimestamp> {
         .or_else(|_| DateTime::strptime("%Y-%m-%dT%H:%M", trimmed))
         .or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M:%S", trimmed))
         .ok()?;
-    let ts = dt.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp();
+    let ts = dt
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .ok()?
+        .timestamp();
     Some(SqliteTimestamp::from_timestamp(ts))
 }
 

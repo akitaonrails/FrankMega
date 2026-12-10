@@ -1,5 +1,5 @@
 use qrcode::{QrCode, render::svg};
-use rand::RngCore;
+use rand::Rng;
 use std::fmt::Write as _;
 use totp_rs::{Algorithm, TOTP};
 
@@ -16,7 +16,7 @@ pub const TOTP_DIGITS: usize = 6;
 /// without padding, matching `ROTP::Base32.random`.
 pub fn generate_totp_secret() -> String {
     let mut raw = [0_u8; 20];
-    rand::thread_rng().fill_bytes(&mut raw);
+    rand::rng().fill_bytes(&mut raw);
     base32_encode(&raw)
 }
 

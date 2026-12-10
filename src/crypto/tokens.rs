@@ -2,7 +2,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use rand::RngCore;
+use rand::Rng;
 use subtle::ConstantTimeEq;
 
 const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -12,7 +12,7 @@ const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// - `n = 24` -> 32 chars (`shared_files.download_hash`, `chunked_uploads` ID)
 pub fn urlsafe_base64(n_bytes: usize) -> String {
     let mut buf = vec![0_u8; n_bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(&buf)
 }
 
@@ -27,7 +27,7 @@ pub fn urlsafe_base64_24() -> String {
 /// Matches Ruby `SecureRandom.base36(len)` (default 28 lowercase `[0-9a-z]` chars for Active Storage blob keys).
 /// Uses rejection sampling (`< 252`, since `252 = 36 * 7`) to eliminate modulo bias.
 pub fn base36_key(len: usize) -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut out = String::with_capacity(len);
     let mut scratch = [0_u8; 64];
 
@@ -53,7 +53,7 @@ pub fn base36_key_28() -> String {
 /// `n_bytes = 8` -> 16 lowercase hex chars (used for admin temporary password resets).
 pub fn random_hex(n_bytes: usize) -> String {
     let mut buf = vec![0_u8; n_bytes];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     hex_encode(&buf)
 }
 
@@ -64,7 +64,7 @@ pub fn random_hex_8() -> String {
 /// Generates 16 random bytes encoded as standard Base64 (used for per-request CSP nonces).
 pub fn random_base64_16() -> String {
     let mut buf = [0_u8; 16];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     STANDARD.encode(buf)
 }
 

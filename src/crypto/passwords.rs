@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use bcrypt::Version;
-use rand::RngCore;
+use rand::Rng;
 
 use crate::error::{AppError, AppResult};
 
@@ -81,7 +81,7 @@ pub fn hash_password_with_cost(password: &str, cost: u32) -> AppResult<String> {
         )));
     }
     let mut salt = [0_u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     let parts = bcrypt::hash_with_salt(password, cost, salt)
         .map_err(|e| AppError::Crypto(format!("bcrypt hashing failed: {e}")))?;
     Ok(parts.format_for_version(Version::TwoA))
