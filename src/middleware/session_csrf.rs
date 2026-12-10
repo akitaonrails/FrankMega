@@ -2,7 +2,7 @@ use std::sync::{Mutex, PoisonError};
 
 use indexmap::IndexMap;
 use jiff::Timestamp;
-use pbkdf2::pbkdf2_hmac;
+use pbkdf2::pbkdf2_hmac_array;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use topcoat::{
@@ -43,12 +43,10 @@ const TOPCOAT_COOKIE_KEY_ITERS: u32 = 65_536;
 /// `PBKDF2-HMAC-SHA256` with domain-separated salt `"topcoat private cookie"` so encrypted
 /// `_frank_mega_session` cookies survive server restarts.
 pub fn derive_cookie_key(secret_key_base: &str) -> Key {
-    let mut derived = [0_u8; 64];
-    pbkdf2_hmac::<Sha256>(
+    let derived = pbkdf2_hmac_array::<Sha256, 64>(
         secret_key_base.as_bytes(),
         TOPCOAT_COOKIE_KEY_SALT,
         TOPCOAT_COOKIE_KEY_ITERS,
-        &mut derived,
     );
     Key::from(&derived)
 }

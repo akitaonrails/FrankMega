@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use aes_gcm::{AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use pbkdf2::pbkdf2_hmac;
+use pbkdf2::pbkdf2_hmac_array;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -44,12 +44,10 @@ struct ArHeaders {
 
 impl ArEncryptor {
     pub fn new(primary_key: &str, key_derivation_salt: &str) -> Self {
-        let mut derived_key = [0_u8; 32];
-        pbkdf2_hmac::<Sha256>(
+        let derived_key = pbkdf2_hmac_array::<Sha256, 32>(
             primary_key.as_bytes(),
             key_derivation_salt.as_bytes(),
             AR_PBKDF2_ITERATIONS,
-            &mut derived_key,
         );
         Self { derived_key }
     }

@@ -10,7 +10,8 @@ pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const MAX_PASSWORD_BYTES: usize = 72;
 
 static DUMMY_BCRYPT_DIGEST: LazyLock<String> = LazyLock::new(|| {
-    hash_password_with_cost("dummy-anti-enumeration-password!", BCRYPT_COST)
+    // Random per process: only its bcrypt cost matters (equalizes timing for unknown emails).
+    hash_password_with_cost(&crate::crypto::tokens::random_hex(16), BCRYPT_COST)
         .expect("dummy bcrypt hash generation cannot fail")
 });
 

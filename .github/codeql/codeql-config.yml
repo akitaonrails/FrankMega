@@ -1,0 +1,4 @@
+# Test fixtures (fixed passwords, keys, Rails golden vectors) are not production
+# secrets; scanning them only produces hard-coded-credential noise.
+paths-ignore:
+  - tests

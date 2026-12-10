@@ -4,7 +4,7 @@ use base64::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::{SignedDuration, Timestamp};
-use pbkdf2::pbkdf2_hmac;
+use pbkdf2::pbkdf2_hmac_array;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -90,41 +90,15 @@ struct IncomingInner {
 impl RailsVerifier {
     pub fn new(secret_key_base: &str) -> Self {
         let skb = secret_key_base.as_bytes();
-        let mut cookie_key_1000 = [0_u8; 64];
-        let mut cookie_key_65536 = [0_u8; 64];
-        let mut token_key_1000 = [0_u8; 64];
-        let mut token_key_65536 = [0_u8; 64];
-
-        pbkdf2_hmac::<Sha256>(
-            skb,
-            SIGNED_COOKIE_SALT.as_bytes(),
-            RAILS_KEY_ITERATIONS_PRIMARY,
-            &mut cookie_key_1000,
-        );
-        pbkdf2_hmac::<Sha256>(
-            skb,
-            SIGNED_COOKIE_SALT.as_bytes(),
-            RAILS_KEY_ITERATIONS_FALLBACK,
-            &mut cookie_key_65536,
-        );
-        pbkdf2_hmac::<Sha256>(
-            skb,
-            TOKEN_FOR_SALT.as_bytes(),
-            RAILS_KEY_ITERATIONS_PRIMARY,
-            &mut token_key_1000,
-        );
-        pbkdf2_hmac::<Sha256>(
-            skb,
-            TOKEN_FOR_SALT.as_bytes(),
-            RAILS_KEY_ITERATIONS_FALLBACK,
-            &mut token_key_65536,
-        );
+        let derive = |salt: &str, iterations: u32| {
+            pbkdf2_hmac_array::<Sha256, 64>(skb, salt.as_bytes(), iterations)
+        };
 
         Self {
-            cookie_key_1000,
-            cookie_key_65536,
-            token_key_1000,
-            token_key_65536,
+            cookie_key_1000: derive(SIGNED_COOKIE_SALT, RAILS_KEY_ITERATIONS_PRIMARY),
+            cookie_key_65536: derive(SIGNED_COOKIE_SALT, RAILS_KEY_ITERATIONS_FALLBACK),
+            token_key_1000: derive(TOKEN_FOR_SALT, RAILS_KEY_ITERATIONS_PRIMARY),
+            token_key_65536: derive(TOKEN_FOR_SALT, RAILS_KEY_ITERATIONS_FALLBACK),
         }
     }
 
