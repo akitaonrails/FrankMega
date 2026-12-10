@@ -37,6 +37,7 @@ impl Layer for HostAndSslLayer {
         None
     }
 
+    #[allow(clippy::redundant_closure_for_method_calls)] // `Authority` is not re-exported by topcoat, so it cannot be named
     fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
         Box::pin(async move {
             let state = context::<AppState>(cx);

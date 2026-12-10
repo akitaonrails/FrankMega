@@ -518,4 +518,290 @@ mod tests {
                 .is_err()
         );
     }
+
+    fn now() -> Timestamp {
+        "2026-12-10T14:50:00Z".parse().unwrap()
+    }
+
+    /// Signs an arbitrary envelope JSON the way Rails would (standard base64 + HMAC-SHA1).
+    fn forge(key: &[u8; 64], envelope_json: &str) -> String {
+        let payload = STANDARD.encode(envelope_json.as_bytes());
+        let sig = hmac_sha1_hex(key, payload.as_bytes());
+        format!("{payload}--{sig}")
+    }
+
+    fn cookie_err(v: &RailsVerifier, cookie: &str) -> String {
+        match v.verify_session_cookie(cookie, now()) {
+            Err(AppError::Crypto(m)) => m,
+            other => panic!("expected crypto error, got {other:?}"),
+        }
+    }
+
+    fn token_err(v: &RailsVerifier, token: &str) -> String {
+        match v.verify_password_reset_token(token, now()) {
+            Err(AppError::Crypto(m)) => m,
+            other => panic!("expected crypto error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_keys() {
+        let dbg = format!("{:?}", RailsVerifier::new(GOLDEN_SKB));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(GOLDEN_SKB));
+    }
+
+    #[test]
+    fn free_functions_round_trip_and_reject_other_secrets() {
+        let exp = now().checked_add(SignedDuration::from_secs(60)).unwrap();
+        let cookie = sign_session_cookie(GOLDEN_SKB, 7, Some(exp));
+        assert_eq!(
+            verify_session_cookie(GOLDEN_SKB, &cookie, now()).unwrap(),
+            7
+        );
+        assert!(verify_session_cookie("another-secret", &cookie, now()).is_err());
+
+        let token = generate_password_reset_token(GOLDEN_SKB, 9, "abcdefghij", now());
+        assert_eq!(
+            verify_password_reset_token(GOLDEN_SKB, &token, now()).unwrap(),
+            (9, "abcdefghij".to_owned())
+        );
+        assert!(verify_password_reset_token("another-secret", &token, now()).is_err());
+    }
+
+    #[test]
+    fn session_cookie_rejects_malformed_and_badly_signed_input() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        assert!(cookie_err(&v, "").contains("malformed"));
+        assert!(cookie_err(&v, "no-separator-here").contains("malformed"));
+        assert!(cookie_err(&v, "--abcd").contains("signature"));
+
+        let good = v.sign_session_cookie(5, None);
+        let (payload, sig) = good.rsplit_once("--").unwrap();
+        // non-hex signature
+        assert!(cookie_err(&v, &format!("{payload}--zzzz")).contains("signature"));
+        // hex but wrong digest length
+        assert!(cookie_err(&v, &format!("{payload}--abcd")).contains("signature"));
+        // correct length but wrong value
+        assert!(cookie_err(&v, &format!("{payload}--{}", "0".repeat(40))).contains("signature"));
+        assert!(cookie_err(&v, &format!("{payload}--{}", "0".repeat(64))).contains("signature"));
+        // tampered payload with the original signature
+        let other = v.sign_session_cookie(6, None);
+        let other_payload = other.rsplit_once("--").unwrap().0;
+        assert!(cookie_err(&v, &format!("{other_payload}--{sig}")).contains("signature"));
+        // different secret
+        assert!(cookie_err(&RailsVerifier::new("different"), &good).contains("signature"));
+        // tolerates surrounding whitespace
+        assert_eq!(
+            v.verify_session_cookie(&format!("  {good}\n"), now())
+                .unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn session_cookie_accepts_65536_iteration_fallback_key_with_sha1() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        let cookie = forge(
+            &v.cookie_key_65536,
+            r#"{"_rails":{"message":"NDI=","exp":null,"pur":"cookie.session_id"}}"#,
+        );
+        assert_eq!(v.verify_session_cookie(&cookie, now()).unwrap(), 42);
+    }
+
+    #[test]
+    fn session_cookie_purpose_and_expiry_checks() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        let wrong = forge(
+            &v.cookie_key_1000,
+            r#"{"_rails":{"message":"NDI=","exp":null,"pur":"cookie.other"}}"#,
+        );
+        assert!(cookie_err(&v, &wrong).contains("purpose mismatch"));
+        let none = forge(&v.cookie_key_1000, r#"{"_rails":{"message":"NDI="}}"#);
+        assert!(cookie_err(&v, &none).contains("purpose mismatch"));
+
+        let bad_exp = forge(
+            &v.cookie_key_1000,
+            r#"{"_rails":{"message":"NDI=","exp":"yesterday","pur":"cookie.session_id"}}"#,
+        );
+        assert!(cookie_err(&v, &bad_exp).contains("invalid session cookie exp"));
+
+        // exp == now is already expired; one millisecond later is valid
+        let at_now = v.sign_session_cookie(1, Some(now()));
+        assert!(cookie_err(&v, &at_now).contains("expired"));
+        let just_after = now().checked_add(SignedDuration::from_millis(1)).unwrap();
+        let ok = v.sign_session_cookie(1, Some(just_after));
+        assert_eq!(v.verify_session_cookie(&ok, now()).unwrap(), 1);
+    }
+
+    #[test]
+    fn session_cookie_payload_shape_errors() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        let sign = |inner: &str| {
+            forge(
+                &v.cookie_key_1000,
+                &format!(r#"{{"_rails":{{{inner},"pur":"cookie.session_id"}}}}"#),
+            )
+        };
+        // message is not base64
+        assert!(cookie_err(&v, &sign(r#""message":"@@@""#)).contains("invalid base64"));
+        // message decodes to non-integer JSON ("abc" -> YWJj)
+        assert!(cookie_err(&v, &sign(r#""message":"YWJj""#)).contains("invalid session_id inside"));
+        // legacy `data` form
+        assert_eq!(
+            v.verify_session_cookie(&sign(r#""data":77"#), now())
+                .unwrap(),
+            77
+        );
+        assert!(cookie_err(&v, &sign(r#""data":"x""#)).contains("invalid session_id data"));
+        // neither message nor data
+        assert!(cookie_err(&v, &sign(r#""exp":null"#)).contains("missing message/data"));
+        // unpadded / URL-safe base64 message is accepted (NDI without padding)
+        assert_eq!(
+            v.verify_session_cookie(&sign(r#""message":"NDI""#), now())
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn session_cookie_envelope_decoding_errors() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        // signed, but payload is not base64
+        let sig = hmac_sha1_hex(&v.cookie_key_1000, b"@@@@");
+        assert!(cookie_err(&v, &format!("@@@@--{sig}")).contains("invalid base64"));
+        // signed, valid base64, not JSON
+        assert!(cookie_err(&v, &forge(&v.cookie_key_1000, "not json")).contains("_rails JSON"));
+        // signed JSON without `_rails`
+        assert!(cookie_err(&v, &forge(&v.cookie_key_1000, r#"{"x":1}"#)).contains("_rails JSON"));
+    }
+
+    #[test]
+    fn password_reset_token_rejects_malformed_and_badly_signed_input() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        assert!(token_err(&v, "").contains("malformed"));
+        assert!(token_err(&v, "abc").contains("malformed"));
+        assert!(token_err(&v, "--abcd").contains("signature"));
+
+        let good = v.generate_password_reset_token(3, "abcdefghij", now());
+        let (payload, _) = good.rsplit_once("--").unwrap();
+        assert!(token_err(&v, &format!("{payload}--nothex")).contains("signature"));
+        assert!(token_err(&v, &format!("{payload}--{}", "1".repeat(40))).contains("signature"));
+        assert!(token_err(&RailsVerifier::new("different"), &good).contains("signature"));
+        assert_eq!(
+            v.verify_password_reset_token(&good, now()).unwrap(),
+            (3, "abcdefghij".to_owned())
+        );
+    }
+
+    #[test]
+    fn password_reset_token_expiry_boundary_and_purpose() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        let expiring_now = v.generate_password_reset_token_expiring_at(1, "abcdefghij", now());
+        assert!(token_err(&v, &expiring_now).contains("expired"));
+        let later = now().checked_add(SignedDuration::from_millis(1)).unwrap();
+        let valid = v.generate_password_reset_token_expiring_at(1, "abcdefghij", later);
+        assert!(v.verify_password_reset_token(&valid, now()).is_ok());
+
+        let wrong_purpose = forge(
+            &v.token_key_1000,
+            r#"{"_rails":{"data":[1,"abcdefghij"],"exp":"2030-01-01T00:00:00.000Z","pur":"User\nother\n900"}}"#,
+        );
+        assert!(token_err(&v, &wrong_purpose).contains("purpose mismatch"));
+    }
+
+    #[test]
+    fn password_reset_token_payload_shape_errors() {
+        let v = RailsVerifier::new(GOLDEN_SKB);
+        let sign = |inner: &str| {
+            forge(
+                &v.token_key_1000,
+                &format!(r#"{{"_rails":{{{inner},"pur":"User\npassword_reset\n900"}}}}"#),
+            )
+        };
+        let exp = r#""exp":"2030-01-01T00:00:00.000Z""#;
+
+        assert!(token_err(&v, &sign(r#""data":[1,"a"]"#)).contains("missing expiration"));
+        assert!(
+            token_err(&v, &sign(r#""data":[1,"a"],"exp":"soon""#))
+                .contains("invalid password reset token expiration")
+        );
+        assert!(token_err(&v, &sign(&format!(r#""data":"bad",{exp}"#))).contains("data payload"));
+        assert!(token_err(&v, &sign(&format!(r#""data":[1],{exp}"#))).contains("data payload"));
+        assert!(token_err(&v, &sign(exp)).contains("missing data/message"));
+        assert!(
+            token_err(&v, &sign(&format!(r#""message":"@@@",{exp}"#))).contains("invalid base64")
+        );
+        // "abc" JSON string is not a (i64, String) tuple
+        assert!(
+            token_err(&v, &sign(&format!(r#""message":"ImFiYyI=",{exp}"#)))
+                .contains("message payload")
+        );
+        // message holding `[5,"zzzzzzzzzz"]` -> WzUsInp6enp6enp6eiJd
+        let msg = STANDARD.encode(br#"[5,"zzzzzzzzzz"]"#);
+        assert_eq!(
+            v.verify_password_reset_token(&sign(&format!(r#""message":"{msg}",{exp}"#)), now())
+                .unwrap(),
+            (5, "zzzzzzzzzz".to_owned())
+        );
+    }
+
+    #[test]
+    fn verify_mac_supports_all_digest_and_key_combinations() {
+        let k1 = [1_u8; 64];
+        let k2 = [2_u8; 64];
+        let data = b"payload";
+        let ok = |sig: String| verify_rails_mac(data, &sig, &k1, &k2);
+        assert!(ok(hex_encode(&hmac_sha1_bytes(&k1, data))));
+        assert!(ok(hex_encode(&hmac_sha1_bytes(&k2, data))));
+        assert!(ok(hex_encode(&hmac_sha256_bytes(&k1, data))));
+        assert!(ok(hex_encode(&hmac_sha256_bytes(&k2, data))));
+        assert!(!ok(hex_encode(&hmac_sha1_bytes(&[3_u8; 64], data))));
+        assert!(!ok(hex_encode(&hmac_sha256_bytes(&[3_u8; 64], data))));
+        assert!(!ok(String::new()));
+        assert!(!verify_rails_mac(
+            b"other",
+            &hex_encode(&hmac_sha1_bytes(&k1, data)),
+            &k1,
+            &k2
+        ));
+    }
+
+    #[test]
+    fn percent_decoding_handles_upper_and_lower_case_escapes() {
+        assert_eq!(percent_decode_base64_if_needed("abc"), "abc");
+        assert_eq!(
+            percent_decode_base64_if_needed("a%3Db%3dc%2Bd%2be%2Ff%2fg"),
+            "a=b=c+d+e/f/g"
+        );
+        // unknown escapes are left untouched
+        assert_eq!(percent_decode_base64_if_needed("a%20b"), "a%20b");
+    }
+
+    #[test]
+    fn flexible_base64_accepts_all_alphabets_and_rejects_garbage() {
+        let bytes = [0xfb_u8, 0xff, 0xfe, 0x01];
+        for enc in [
+            STANDARD.encode(bytes),
+            URL_SAFE.encode(bytes),
+            STANDARD_NO_PAD.encode(bytes),
+            URL_SAFE_NO_PAD.encode(bytes),
+        ] {
+            assert_eq!(decode_flexible_base64(&enc).unwrap(), bytes);
+        }
+        assert!(matches!(
+            decode_flexible_base64("%%%"),
+            Err(AppError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn iso8601_millis_formatting_truncates_to_milliseconds() {
+        let ts: Timestamp = "2026-12-10T14:58:47.393999Z".parse().unwrap();
+        assert_eq!(format_iso8601_millis(ts), "2026-12-10T14:58:47.393Z");
+        assert_eq!(
+            format_iso8601_millis("2026-01-02T03:04:05Z".parse().unwrap()),
+            "2026-01-02T03:04:05.000Z"
+        );
+    }
 }

@@ -209,4 +209,177 @@ mod tests {
         let tampered = r#"{"p":"fsZNAOYPwPcgexfdzPzM4w==","h":{"iv":"Ja7cRC6Zl5IinQIS","at":"AAAAAAAAAAAAAAAAAAAAAA=="}}"#;
         assert!(enc.decrypt(tampered).is_err());
     }
+
+    fn enc() -> ArEncryptor {
+        ArEncryptor::new("test-primary-key", "test-salt")
+    }
+
+    fn envelope(p: &str, iv: &str, at: &str, c: Option<bool>) -> String {
+        let c = c.map_or(String::new(), |v| format!(r#","c":{v}"#));
+        format!(r#"{{"p":"{p}","h":{{"iv":"{iv}","at":"{at}"{c}}}}}"#)
+    }
+
+    #[test]
+    fn debug_output_redacts_key() {
+        let dbg = format!("{:?}", enc());
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&hex_encode(enc().derived_key())));
+    }
+
+    #[test]
+    fn encrypt_uses_fresh_iv_each_time() {
+        let e = enc();
+        assert_ne!(e.encrypt("same").unwrap(), e.encrypt("same").unwrap());
+    }
+
+    #[test]
+    fn threshold_boundary_compresses_only_above_140_bytes() {
+        let e = enc();
+        let at = "a".repeat(AR_COMPRESSION_THRESHOLD);
+        assert!(!e.encrypt(&at).unwrap().contains(r#""c":true"#));
+        let above = "a".repeat(AR_COMPRESSION_THRESHOLD + 1);
+        let ct = e.encrypt(&above).unwrap();
+        assert!(ct.contains(r#""c":true"#));
+        assert_eq!(e.decrypt(&ct).unwrap(), above);
+    }
+
+    #[test]
+    fn empty_and_unicode_round_trip() {
+        let e = enc();
+        assert_eq!(e.decrypt(&e.encrypt("").unwrap()).unwrap(), "");
+        let uni = "segredo-çãõ-🔒";
+        assert_eq!(e.decrypt(&e.encrypt(uni).unwrap()).unwrap(), uni);
+    }
+
+    #[test]
+    fn decrypt_rejects_invalid_json() {
+        for raw in ["", "not json", "{}", r#"{"p":"x"}"#, r#"{"p":1,"h":{}}"#] {
+            assert!(
+                matches!(enc().decrypt(raw), Err(AppError::Crypto(m)) if m.contains("invalid AR encryption JSON")),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decrypt_rejects_invalid_base64_fields() {
+        let ok_iv = STANDARD.encode([0_u8; 12]);
+        let ok_at = STANDARD.encode([0_u8; 16]);
+        let cases = [
+            (envelope("!!!", &ok_iv, &ok_at, None), "payload base64"),
+            (envelope("AAAA", "!!!", &ok_at, None), "iv base64"),
+            (envelope("AAAA", &ok_iv, "!!!", None), "auth tag base64"),
+        ];
+        for (json, needle) in cases {
+            assert!(
+                matches!(enc().decrypt(&json), Err(AppError::Crypto(m)) if m.contains(needle)),
+                "{needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn decrypt_rejects_wrong_iv_and_tag_lengths() {
+        let iv11 = STANDARD.encode([0_u8; 11]);
+        let iv12 = STANDARD.encode([0_u8; 12]);
+        let at15 = STANDARD.encode([0_u8; 15]);
+        let at16 = STANDARD.encode([0_u8; 16]);
+        assert!(matches!(
+            enc().decrypt(&envelope("AAAA", &iv11, &at16, None)),
+            Err(AppError::Crypto(m)) if m.contains("IV length: expected 12, got 11")
+        ));
+        assert!(matches!(
+            enc().decrypt(&envelope("AAAA", &iv12, &at15, None)),
+            Err(AppError::Crypto(m)) if m.contains("auth tag length: expected 16, got 15")
+        ));
+    }
+
+    #[test]
+    fn decrypt_rejects_tampered_payload_iv_and_tag() {
+        let e = enc();
+        let ct = e.encrypt("JBSWY3DPEHPK3PXP").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&ct).unwrap();
+        let flip = |field_path: &[&str]| {
+            let mut v = v.clone();
+            let slot = match field_path {
+                ["p"] => &mut v["p"],
+                [h, f] => &mut v[*h][*f],
+                _ => unreachable!(),
+            };
+            let mut bytes = STANDARD.decode(slot.as_str().unwrap()).unwrap();
+            bytes[0] ^= 0x01;
+            *slot = serde_json::Value::String(STANDARD.encode(bytes));
+            v.to_string()
+        };
+        for path in [&["p"][..], &["h", "iv"], &["h", "at"]] {
+            assert!(
+                matches!(e.decrypt(&flip(path)), Err(AppError::Crypto(m)) if m.contains("tag mismatch")),
+                "{path:?}"
+            );
+        }
+        assert_eq!(e.decrypt(&ct).unwrap(), "JBSWY3DPEHPK3PXP");
+    }
+
+    /// Encrypts raw bytes with the encryptor's key, bypassing `encrypt()`'s own framing.
+    fn seal_raw(e: &ArEncryptor, data: &[u8], compressed: Option<bool>) -> String {
+        let iv = [7_u8; 12];
+        let mut buf = data.to_vec();
+        let cipher = Aes256Gcm::new_from_slice(e.derived_key()).unwrap();
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&iv), b"", &mut buf)
+            .unwrap();
+        envelope(
+            &STANDARD.encode(&buf),
+            &STANDARD.encode(iv),
+            &STANDARD.encode(tag),
+            compressed,
+        )
+    }
+
+    #[test]
+    fn decrypt_rejects_invalid_utf8_plaintext() {
+        let e = enc();
+        let json = seal_raw(&e, &[0xff, 0xfe, 0xfd], None);
+        assert!(matches!(
+            e.decrypt(&json),
+            Err(AppError::Crypto(m)) if m.contains("not valid UTF-8")
+        ));
+    }
+
+    #[test]
+    fn decrypt_rejects_bad_zlib_stream_when_flagged_compressed() {
+        let e = enc();
+        let json = seal_raw(&e, b"definitely not zlib", Some(true));
+        assert!(matches!(
+            e.decrypt(&json),
+            Err(AppError::Crypto(m)) if m.contains("zlib inflate failed")
+        ));
+    }
+
+    #[test]
+    fn compressed_flag_false_leaves_payload_untouched() {
+        let e = enc();
+        let json = seal_raw(&e, b"plain", Some(false));
+        assert_eq!(e.decrypt(&json).unwrap(), "plain");
+    }
+
+    #[test]
+    fn decrypt_enforces_decompression_size_cap() {
+        let e = enc();
+        let deflate = |n: usize| {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+            z.write_all(&vec![b'a'; n]).unwrap();
+            z.finish().unwrap()
+        };
+        let cap = usize::try_from(MAX_DECOMPRESSED_BYTES).unwrap();
+
+        let at_cap = seal_raw(&e, &deflate(cap), Some(true));
+        assert_eq!(e.decrypt(&at_cap).unwrap().len(), cap);
+
+        let over = seal_raw(&e, &deflate(cap + 1), Some(true));
+        assert!(matches!(
+            e.decrypt(&over),
+            Err(AppError::Crypto(m)) if m.contains("exceeds safety limit")
+        ));
+    }
 }

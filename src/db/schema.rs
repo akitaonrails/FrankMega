@@ -5,7 +5,7 @@ use crate::{
     error::AppResult,
 };
 
-/// All 13 Rails migration versions present in FrankMega v1.0.2 (`db/schema.rb` version `2026_08_15_195227`).
+/// All 13 Rails migration versions present in `FrankMega` v1.0.2 (`db/schema.rb` version `2026_08_15_195227`).
 pub const RAILS_SCHEMA_MIGRATION_VERSIONS: &[&str; 13] = &[
     "20260221144155",
     "20260221144156",

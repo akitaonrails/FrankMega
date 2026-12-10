@@ -204,8 +204,7 @@ impl AppConfig {
         };
 
         let tmp_chunk_dir = non_empty("TMP_CHUNK_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("tmp/chunked_uploads"));
+            .map_or_else(|| PathBuf::from("tmp/chunked_uploads"), PathBuf::from);
 
         let default_origin = format!("http://localhost:{port}");
         let webauthn_origin_raw = require_in_prod("WEBAUTHN_ORIGIN", &default_origin)?;
@@ -297,8 +296,8 @@ impl AppConfig {
         let ban_duration_secs =
             parse_optional_num(&non_empty, "BAN_DURATION_SECONDS", default_ban_secs)?;
         let enable_banning = match non_empty("ENABLE_BANNING").as_deref() {
-            Some("true") | Some("1") => true,
-            Some("false") | Some("0") => false,
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
             Some(other) => {
                 return Err(AppError::Config(format!(
                     "ENABLE_BANNING must be true or false (got {other})"
@@ -509,5 +508,300 @@ mod tests {
                 .unwrap();
         assert_eq!(cfg_fallback.app_locale, "en");
         assert_eq!(cfg_fallback.locale(), locale!("en"));
+    }
+
+    fn load(pairs: &[(&str, &str)], rails_dir: bool) -> AppResult<AppConfig> {
+        let vars: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        AppConfig::from_lookup_with_fs(|k| vars.get(k).cloned(), rails_dir)
+    }
+
+    fn err_of(pairs: &[(&str, &str)]) -> String {
+        load(pairs, false).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn app_env_helpers() {
+        assert!(AppEnv::Production.is_production());
+        assert!(!AppEnv::Development.is_production());
+        assert!(!AppEnv::Test.is_production());
+        assert_eq!(AppEnv::Production.as_str(), "production");
+        assert_eq!(AppEnv::Development.as_str(), "development");
+        assert_eq!(AppEnv::Test.as_str(), "test");
+    }
+
+    #[test]
+    fn from_env_and_from_lookup_agree_with_process_env() {
+        let from_env = AppConfig::from_env();
+        let from_lookup = AppConfig::from_lookup(|k| std::env::var(k).ok());
+        match (from_env, from_lookup) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.env, b.env);
+                assert_eq!(a.port, b.port);
+                assert_eq!(a.storage_path, b.storage_path);
+            }
+            (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+            _ => panic!("from_env and from_lookup disagreed"),
+        }
+    }
+
+    #[test]
+    fn env_selection_prefers_app_env_and_rejects_unknown() {
+        let cfg = load(&[("APP_ENV", "test"), ("RAILS_ENV", "production")], false).unwrap();
+        assert_eq!(cfg.env, AppEnv::Test);
+        assert_eq!(cfg.database_path, PathBuf::from("storage/test.sqlite3"));
+        assert_eq!(cfg.active_storage_service_name(), "local");
+
+        let cfg = load(&[("RAILS_ENV", "development")], false).unwrap();
+        assert_eq!(cfg.env, AppEnv::Development);
+
+        let cfg = load(&[("APP_ENV", "   "), ("RAILS_ENV", "test")], false).unwrap();
+        assert_eq!(cfg.env, AppEnv::Test);
+
+        assert!(
+            err_of(&[("APP_ENV", "staging")])
+                .contains("unsupported APP_ENV/RAILS_ENV value: staging")
+        );
+    }
+
+    #[test]
+    fn bind_addr_override_and_validation() {
+        let cfg = load(&[("BIND_ADDR", "::1")], false).unwrap();
+        assert_eq!(cfg.bind_addr, "::1".parse::<IpAddr>().unwrap());
+
+        let cfg = load(&[("BIND_ADDR", " 10.1.2.3 ")], false).unwrap();
+        assert_eq!(cfg.bind_addr, IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+
+        let msg = err_of(&[("BIND_ADDR", "mega.example.com")]);
+        assert!(msg.contains("BIND_ADDR must be a valid IP address"));
+        assert!(msg.contains("mega.example.com"));
+    }
+
+    #[test]
+    fn port_override_and_invalid_numbers() {
+        let cfg = load(&[("PORT", "8080")], false).unwrap();
+        assert_eq!(cfg.port, 8080);
+        assert_eq!(cfg.base_url(), "http://localhost:8080");
+        assert_eq!(cfg.webauthn_origin.as_str(), "http://localhost:8080/");
+
+        let msg = err_of(&[("PORT", "abc")]);
+        assert!(msg.contains("invalid numeric value for PORT (abc)"));
+        assert!(err_of(&[("PORT", "70000")]).contains("PORT"));
+        assert!(err_of(&[("USER_DISK_QUOTA_BYTES", "-1")]).contains("USER_DISK_QUOTA_BYTES"));
+    }
+
+    #[test]
+    fn production_requires_host_and_each_secret() {
+        let mut vars = prod_vars();
+        for key in [
+            "HOST",
+            "WEBAUTHN_ORIGIN",
+            "WEBAUTHN_RP_ID",
+            "ACTIVE_RECORD_ENCRYPTION_PRIMARY_KEY",
+            "ACTIVE_RECORD_ENCRYPTION_DETERMINISTIC_KEY",
+            "ACTIVE_RECORD_ENCRYPTION_KEY_DERIVATION_SALT",
+        ] {
+            let removed = vars.remove(key).unwrap();
+            let err =
+                AppConfig::from_lookup_with_fs(|k| vars.get(k).map(|v| (*v).to_owned()), true)
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains(key), "expected error naming {key}, got {err}");
+            vars.insert(key, removed);
+        }
+    }
+
+    #[test]
+    fn secret_key_base_dummy_relaxes_production_requirements() {
+        let cfg = load(
+            &[("RAILS_ENV", "production"), ("SECRET_KEY_BASE_DUMMY", "1")],
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.env, AppEnv::Production);
+        assert_eq!(cfg.host, "localhost");
+        assert!(cfg.secret_key_base.starts_with("dev-only"));
+        assert_eq!(cfg.webauthn_rp_id, "localhost");
+        assert_eq!(cfg.ar_encryption_primary_key, DEV_AR_PRIMARY_KEY);
+        assert_eq!(cfg.active_storage_service_name(), "production");
+
+        let cfg = load(
+            &[("RAILS_ENV", "production"), ("SECRET_KEY_BASE_DUMMY", "0")],
+            false,
+        );
+        assert!(cfg.is_err());
+    }
+
+    #[test]
+    fn production_storage_and_database_derivation() {
+        let base = [("RAILS_ENV", "production"), ("SECRET_KEY_BASE_DUMMY", "1")];
+
+        let cfg = load(&base, true).unwrap();
+        assert_eq!(cfg.storage_path, PathBuf::from("/rails/storage/uploads"));
+        assert_eq!(
+            cfg.database_path,
+            PathBuf::from("/rails/storage/production.sqlite3")
+        );
+
+        let cfg = load(&base, false).unwrap();
+        assert_eq!(cfg.storage_path, PathBuf::from("storage/uploads"));
+        assert_eq!(
+            cfg.database_path,
+            PathBuf::from("storage/production.sqlite3")
+        );
+
+        let mut with_storage = base.to_vec();
+        with_storage.push(("STORAGE_PATH", "uploads"));
+        let cfg = load(&with_storage, false).unwrap();
+        assert_eq!(cfg.storage_path, PathBuf::from("uploads"));
+        assert_eq!(
+            cfg.database_path,
+            PathBuf::from("storage/production.sqlite3")
+        );
+
+        let mut with_db = base.to_vec();
+        with_db.push(("DATABASE_PATH", "/data/app.db"));
+        let cfg = load(&with_db, true).unwrap();
+        assert_eq!(cfg.database_path, PathBuf::from("/data/app.db"));
+    }
+
+    #[test]
+    fn non_production_storage_defaults_and_overrides() {
+        let cfg = load(&[], false).unwrap();
+        assert_eq!(cfg.storage_path, PathBuf::from("storage"));
+        assert_eq!(cfg.tmp_chunk_dir, PathBuf::from("tmp/chunked_uploads"));
+
+        let cfg = load(
+            &[
+                ("STORAGE_PATH", "/srv/files"),
+                ("DATABASE_PATH", "/srv/db.sqlite3"),
+                ("TMP_CHUNK_DIR", "/srv/chunks"),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(cfg.storage_path, PathBuf::from("/srv/files"));
+        assert_eq!(cfg.database_path, PathBuf::from("/srv/db.sqlite3"));
+        assert_eq!(cfg.tmp_chunk_dir, PathBuf::from("/srv/chunks"));
+    }
+
+    #[test]
+    fn webauthn_origin_must_be_valid_url() {
+        let msg = err_of(&[("WEBAUTHN_ORIGIN", "not a url")]);
+        assert!(msg.contains("WEBAUTHN_ORIGIN must be a valid URL"));
+    }
+
+    #[test]
+    fn force_ssl_override_and_base_url_variants() {
+        let cfg = load(&[("FORCE_SSL", "true")], false).unwrap();
+        assert!(cfg.force_ssl);
+        assert_eq!(cfg.base_url(), "https://localhost:3000");
+
+        let cfg = load(&[("FORCE_SSL", "true"), ("PORT", "443")], false).unwrap();
+        assert_eq!(cfg.base_url(), "https://localhost");
+
+        let cfg = load(&[("PORT", "80")], false).unwrap();
+        assert_eq!(cfg.base_url(), "http://localhost");
+
+        let cfg = load(&[("HOST", "example.com:9000")], false).unwrap();
+        assert_eq!(cfg.base_url(), "http://example.com:9000");
+
+        let mut vars = prod_vars();
+        vars.insert("FORCE_SSL", "false");
+        let cfg =
+            AppConfig::from_lookup_with_fs(|k| vars.get(k).map(|v| (*v).to_owned()), true).unwrap();
+        assert!(!cfg.force_ssl);
+        assert_eq!(cfg.base_url(), "http://mega.akitando.io");
+
+        let cfg = load(&[("FORCE_SSL", "yes")], false).unwrap();
+        assert!(!cfg.force_ssl);
+    }
+
+    #[test]
+    fn numeric_limits_use_defaults_and_overrides() {
+        let cfg = load(&[], false).unwrap();
+        assert_eq!(cfg.user_disk_quota_bytes, DEFAULT_USER_DISK_QUOTA_BYTES);
+        assert_eq!(cfg.disk_quota_grace_bytes, DEFAULT_DISK_QUOTA_GRACE_BYTES);
+        assert_eq!(cfg.max_upload_size_bytes, DEFAULT_MAX_UPLOAD_SIZE_BYTES);
+        assert_eq!(cfg.upload_chunk_size_bytes, DEFAULT_UPLOAD_CHUNK_SIZE_BYTES);
+        assert_eq!(
+            cfg.max_active_files_per_user,
+            DEFAULT_MAX_ACTIVE_FILES_PER_USER
+        );
+        assert_eq!(cfg.session_lifetime_hours, DEFAULT_SESSION_LIFETIME_HOURS);
+        assert_eq!(cfg.smtp_address, "localhost");
+        assert_eq!(cfg.smtp_port, 587);
+        assert!(cfg.smtp_username.is_none() && cfg.smtp_password.is_none());
+
+        let cfg = load(
+            &[
+                ("USER_DISK_QUOTA_BYTES", "10"),
+                ("DISK_QUOTA_GRACE_BYTES", "2"),
+                ("MAX_UPLOAD_SIZE_BYTES", "5"),
+                ("UPLOAD_CHUNK_SIZE_BYTES", "3"),
+                ("MAX_ACTIVE_FILES_PER_USER", "7"),
+                ("SESSION_LIFETIME_HOURS", "12"),
+                ("MAX_REQUEST_BODY", "999"),
+                ("SMTP_ADDRESS", "smtp.example.com"),
+                ("SMTP_PORT", "465"),
+                ("SMTP_USERNAME", "mailer"),
+                ("SMTP_PASSWORD", "pw"),
+                ("RATE_LIMIT_MULTIPLIER", "4"),
+                ("BAN_DURATION_SECONDS", "30"),
+                ("MAX_INVALID_HASH_ATTEMPTS", "2"),
+                ("RAILS_MASTER_KEY", "mk"),
+                ("SETUP_TOKEN", "tok"),
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.user_disk_quota_bytes, 10);
+        assert_eq!(cfg.disk_quota_grace_bytes, 2);
+        assert_eq!(cfg.max_upload_size_bytes, 5);
+        assert_eq!(cfg.upload_chunk_size_bytes, 3);
+        assert_eq!(cfg.max_active_files_per_user, 7);
+        assert_eq!(cfg.session_lifetime_hours, 12);
+        assert_eq!(cfg.max_request_body, 999);
+        assert_eq!(cfg.smtp_address, "smtp.example.com");
+        assert_eq!(cfg.smtp_port, 465);
+        assert_eq!(cfg.smtp_username.as_deref(), Some("mailer"));
+        assert_eq!(cfg.smtp_password.as_deref(), Some("pw"));
+        assert_eq!(cfg.rate_limit_multiplier, 4);
+        assert_eq!(cfg.ban_duration, Duration::from_secs(30));
+        assert_eq!(cfg.max_invalid_hash_attempts, 2);
+        assert_eq!(cfg.rails_master_key.as_deref(), Some("mk"));
+        assert_eq!(cfg.setup_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn zero_chunk_size_is_rejected() {
+        assert!(
+            err_of(&[("UPLOAD_CHUNK_SIZE_BYTES", "0")])
+                .contains("UPLOAD_CHUNK_SIZE_BYTES must be greater than 0")
+        );
+    }
+
+    #[test]
+    fn enable_banning_parsing() {
+        for (raw, expected) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            let cfg = load(&[("ENABLE_BANNING", raw)], false).unwrap();
+            assert_eq!(cfg.enable_banning, expected, "ENABLE_BANNING={raw}");
+        }
+        let cfg = load(
+            &[
+                ("RAILS_ENV", "production"),
+                ("SECRET_KEY_BASE_DUMMY", "1"),
+                ("ENABLE_BANNING", "false"),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(!cfg.enable_banning);
+        assert!(
+            err_of(&[("ENABLE_BANNING", "maybe")])
+                .contains("ENABLE_BANNING must be true or false (got maybe)")
+        );
     }
 }

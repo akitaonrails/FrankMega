@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Uploads not completed within this window are pruned (`ChunkedUploadStore::EXPIRY`).
-pub const EXPIRY: Duration = Duration::from_secs(6 * 3600);
+pub const EXPIRY: Duration = Duration::from_hours(6);
 /// At most this many in-flight chunked uploads per user.
 pub const MAX_PENDING_PER_USER: usize = 5;
 
@@ -202,9 +202,9 @@ impl ChunkedUploadStore {
         let user = users::find_by_id(db.pool(), user_id)
             .await?
             .ok_or(ChunkError::NotFound)?;
-        let used = users::storage_used(db.pool(), user_id).await?;
+        let used_bytes = users::storage_used(db.pool(), user_id).await?;
         if !user.can_upload(
-            used,
+            used_bytes,
             byte_size,
             config.user_disk_quota_bytes,
             config.disk_quota_grace_bytes,
@@ -218,7 +218,7 @@ impl ChunkedUploadStore {
         }
         let pending_bytes: i128 = pending.iter().map(|m| i128::from(m.byte_size)).sum();
         let remaining = i128::from(user.effective_disk_quota(config.user_disk_quota_bytes))
-            - i128::from(used)
+            - i128::from(used_bytes)
             + i128::from(config.disk_quota_grace_bytes);
         if pending_bytes + i128::from(byte_size) > remaining {
             return Err(ChunkError::PendingQuotaExceeded.into());

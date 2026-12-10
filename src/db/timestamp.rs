@@ -11,11 +11,11 @@ use sqlx::{
 
 use crate::error::{AppError, AppResult};
 
-/// Rails ActiveRecord SQLite `datetime(6)` timestamp wrapper.
+/// Rails `ActiveRecord` SQLite `datetime(6)` timestamp wrapper.
 ///
 /// Always encodes to UTC `"YYYY-MM-DD HH:MM:SS.ffffff"` (space separator, 6 microsecond digits,
 /// no timezone suffix) so SQLite lexicographical comparisons (`WHERE expires_at > ?`) match
-/// ActiveRecord rows 1:1.
+/// `ActiveRecord` rows 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SqliteTimestamp(pub Timestamp);
@@ -67,7 +67,7 @@ impl SqliteTimestamp {
         )
     }
 
-    /// Formats as `"%Y-%m-%d %H:%M UTC"` (used in admin/shared_files/show).
+    /// Formats as `"%Y-%m-%d %H:%M UTC"` (used in `admin/shared_files/show`).
     pub fn format_human_utc(self) -> String {
         let zdt = self.0.to_zoned(jiff::tz::TimeZone::UTC);
         let dt = zdt.datetime();
@@ -241,5 +241,112 @@ mod tests {
         assert_eq!(now.add_seconds(i64::MIN).as_timestamp(), Timestamp::MIN);
         assert_eq!(now.add_hours(i64::MAX).as_timestamp(), Timestamp::MAX);
         assert_eq!(now.add_hours(i64::MIN).as_timestamp(), Timestamp::MIN);
+    }
+
+    #[test]
+    fn parse_flexible_accepts_utc_suffix_offsets_and_trims() {
+        let a = SqliteTimestamp::parse_flexible("  2026-02-21 18:05:12.5 UTC ").unwrap();
+        assert_eq!(a.format_sqlite(), "2026-02-21 18:05:12.500000");
+        let b = SqliteTimestamp::parse_flexible("2026-02-21T20:05:12+02:00").unwrap();
+        assert_eq!(b.format_sqlite(), "2026-02-21 18:05:12.000000");
+        let c = SqliteTimestamp::parse_flexible("2026-02-21T16:05:12-02:00").unwrap();
+        assert_eq!(c, b);
+        let d = SqliteTimestamp::parse_flexible("2026-02-21T18:05:12z").unwrap();
+        assert_eq!(d.format_sqlite(), "2026-02-21 18:05:12.000000");
+    }
+
+    #[test]
+    fn parse_flexible_rejects_empty_and_garbage() {
+        for raw in ["", "   ", "not a date", "2026-13-45 99:99:99", "2026-02-21"] {
+            assert!(
+                matches!(
+                    SqliteTimestamp::parse_flexible(raw),
+                    Err(AppError::Validation(_))
+                ),
+                "should reject {raw:?}"
+            );
+        }
+        let err = SqliteTimestamp::parse_flexible("garbage").unwrap_err();
+        assert!(err.to_string().contains("invalid timestamp 'garbage'"));
+    }
+
+    #[test]
+    fn display_from_str_and_conversions_round_trip() {
+        let ts: SqliteTimestamp = "2026-02-21 18:05:12.753339".parse().unwrap();
+        assert_eq!(ts.to_string(), "2026-02-21 18:05:12.753339");
+        assert!("bogus".parse::<SqliteTimestamp>().is_err());
+
+        let raw: Timestamp = ts.into();
+        assert_eq!(raw, ts.as_timestamp());
+        assert_eq!(SqliteTimestamp::from(raw), ts);
+        assert_eq!(SqliteTimestamp::from_timestamp(raw), ts);
+    }
+
+    #[test]
+    fn add_seconds_and_hours_move_by_exact_amounts_and_order_correctly() {
+        let ts: SqliteTimestamp = "2026-02-21 18:05:12".parse().unwrap();
+        assert_eq!(
+            ts.add_seconds(60).format_sqlite(),
+            "2026-02-21 18:06:12.000000"
+        );
+        assert_eq!(
+            ts.add_seconds(-12).format_sqlite(),
+            "2026-02-21 18:05:00.000000"
+        );
+        assert_eq!(
+            ts.add_hours(7).format_sqlite(),
+            "2026-02-22 01:05:12.000000"
+        );
+        assert!(ts.add_hours(1) > ts);
+    }
+
+    #[test]
+    fn serde_is_transparent_over_timestamp() {
+        let ts: SqliteTimestamp = "2026-02-21 18:05:12".parse().unwrap();
+        let json = serde_json::to_string(&ts).unwrap();
+        assert_eq!(json, serde_json::to_string(&ts.as_timestamp()).unwrap());
+        let back: SqliteTimestamp = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ts);
+    }
+
+    #[test]
+    fn db_type_name_is_datetime() {
+        assert_eq!(SqliteTimestamp::db_type_name(), "DATETIME");
+    }
+
+    #[tokio::test]
+    async fn sqlx_encode_decode_round_trips_and_compares_lexicographically() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let ts: SqliteTimestamp = "2026-02-21 18:05:12.753339".parse().unwrap();
+
+        let (text, back): (String, SqliteTimestamp) = sqlx::query_as("SELECT ?1, ?1")
+            .bind(ts)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(text, "2026-02-21 18:05:12.753339");
+        assert_eq!(back, ts);
+
+        let (later,): (bool,) = sqlx::query_as("SELECT ?1 > ?2")
+            .bind(ts.add_seconds(1))
+            .bind(ts)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(later);
+
+        let (legacy,): (SqliteTimestamp,) = sqlx::query_as("SELECT '2026-02-21 18:05:12'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(legacy.format_sqlite(), "2026-02-21 18:05:12.000000");
+
+        let bad: Result<(SqliteTimestamp,), _> =
+            sqlx::query_as("SELECT 'garbage'").fetch_one(&pool).await;
+        assert!(bad.is_err());
     }
 }

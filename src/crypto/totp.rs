@@ -1,5 +1,6 @@
 use qrcode::{QrCode, render::svg};
 use rand::RngCore;
+use std::fmt::Write as _;
 use totp_rs::{Algorithm, TOTP};
 
 use crate::{
@@ -31,6 +32,8 @@ pub fn provisioning_uri(secret_base32: &str, email_address: &str, issuer: &str) 
 }
 
 /// Renders a standalone SVG QR code with module size 4 (`rqrcode` `as_svg(module_size: 4, standalone: true)` parity).
+// QR dimensions are tiny (<= ~200 modules), so the u32 cast cannot truncate.
+#[allow(clippy::cast_possible_truncation)]
 pub fn render_qr_svg(content: &str) -> AppResult<String> {
     let code = QrCode::new(content.as_bytes())
         .map_err(|e| AppError::Crypto(format!("QR code generation failed: {e}")))?;
@@ -75,7 +78,10 @@ pub fn verify_totp_with_drift(
     }
 
     let totp = build_totp(secret_base32).ok()?;
-    let current_step = (now_secs as u64) / TOTP_PERIOD_SECS;
+    // now_secs >= 0 is checked above.
+    #[allow(clippy::cast_sign_loss)]
+    let now_unsigned = now_secs as u64;
+    let current_step = now_unsigned / TOTP_PERIOD_SECS;
 
     // Check current step first, then -1 step (drift_behind: 30s), then +1 step (drift_ahead: 30s)
     let mut candidate_steps = Vec::with_capacity(3);
@@ -189,7 +195,7 @@ fn percent_encode_component(s: &str) -> String {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -220,6 +226,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cast_sign_loss)] // fixed positive literals
     fn verifies_totp_within_plus_minus_one_step_and_blocks_replay() {
         // Matches golden vector secret from ar_encryption ("JBSWY3DPEHPK3PXP")
         let secret = "JBSWY3DPEHPK3PXP";

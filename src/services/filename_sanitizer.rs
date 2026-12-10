@@ -154,10 +154,11 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
     {
         return true;
     }
-    if name.len() == 4 {
-        let prefix = &name[..3];
-        let digit = name.as_bytes()[3];
-        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+    // Compare bytes: a 4-byte name may hold a multibyte char (`oké`), so `&name[..3]` could panic.
+    if let [a, b, c, digit] = name.as_bytes() {
+        let prefix = [*a, *b, *c];
+        let digit = *digit;
+        if (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
             && matches!(digit, b'1'..=b'9')
         {
             return true;
@@ -285,6 +286,13 @@ fn valid_utf8_byteslice(value: &str, max_bytes: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn four_byte_stem_with_multibyte_char_does_not_panic() {
+        assert_eq!(super::sanitize_filename("oké.txt", None), "oké.txt");
+        assert_eq!(super::sanitize_filename("COM1.txt", None), "_COM1.txt");
+        assert_eq!(super::sanitize_filename("lpt9", None), "_lpt9");
+    }
+
     use super::*;
 
     #[test]
@@ -370,6 +378,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::case_sensitive_file_extension_comparisons)] // exact-case extension is the Rails behavior under test
     fn truncates_to_255_utf8_bytes_preserving_extension_and_multibyte_boundaries() {
         let long_ascii = format!("{}.txt", "a".repeat(300));
         let out = sanitize_filename(&long_ascii, None);
@@ -391,5 +400,172 @@ mod tests {
         assert_eq!(sanitize_filename("...", None), "unnamed_file");
         assert_eq!(sanitize_filename("///", None), "unnamed_file");
         assert_eq!(sanitize_filename("?:*<>|", None), "unnamed_file");
+    }
+
+    #[test]
+    fn strips_replacement_characters_from_lossy_decoded_names() {
+        assert_eq!(
+            sanitize_filename("re\u{FFFD}port\u{FFFD}.pdf", None),
+            "report.pdf"
+        );
+        assert_eq!(sanitize_filename("\u{FFFD}\u{FFFD}", None), "unnamed_file");
+    }
+
+    #[test]
+    fn invalid_utf8_edge_cases_in_byte_input() {
+        // Truncated multibyte sequence at the very end is dropped.
+        assert_eq!(sanitize_filename_bytes(b"abc\xe2\x82", None), "abc");
+        assert_eq!(sanitize_filename_bytes(b"\xff\xfe", None), "unnamed_file");
+        assert_eq!(
+            sanitize_filename_bytes("long\u{e9}.txt".as_bytes(), None),
+            "long\u{e9}.txt"
+        );
+    }
+
+    #[test]
+    fn basename_edge_cases() {
+        assert_eq!(posix_file_basename(""), "");
+        assert_eq!(posix_file_basename("/"), "/");
+        assert_eq!(posix_file_basename("///"), "/");
+        assert_eq!(posix_file_basename("a/b/"), "b");
+        assert_eq!(posix_file_basename("plain"), "plain");
+        assert_eq!(sanitize_filename("dir/sub/file.txt/", None), "file.txt");
+    }
+
+    #[test]
+    fn whitespace_handling_covers_unicode_and_inner_runs() {
+        assert_eq!(sanitize_filename("a\t\n b\u{00A0}c.txt", None), "a b c.txt");
+        assert_eq!(sanitize_filename("   ", None), "unnamed_file");
+        assert_eq!(sanitize_filename("a  ", None), "a");
+    }
+
+    #[test]
+    fn reserved_names_only_match_exact_stems() {
+        assert!(is_windows_reserved_device_name("Con"));
+        assert!(is_windows_reserved_device_name("COM9"));
+        assert!(is_windows_reserved_device_name("lpt1"));
+        assert!(!is_windows_reserved_device_name("COM10"));
+        assert!(!is_windows_reserved_device_name("LPT0"));
+        assert!(!is_windows_reserved_device_name("ABC1"));
+        assert!(!is_windows_reserved_device_name(""));
+        // Only the final extension is stripped when checking the stem.
+        assert_eq!(sanitize_filename("nul.tar.gz", None), "nul.tar.gz");
+        assert_eq!(sanitize_filename("con.tar", None), "_con.tar");
+    }
+
+    #[test]
+    fn canonical_extension_table_is_applied_to_mismatched_junk_names() {
+        let cases = [
+            ("text/plain", "txt"),
+            ("text/csv", "csv"),
+            ("text/html", "html"),
+            ("text/css", "css"),
+            ("application/json", "json"),
+            ("application/pdf", "pdf"),
+            ("application/zip", "zip"),
+            ("application/gzip", "gz"),
+            ("application/x-bzip2", "bz2"),
+            ("application/x-xz", "xz"),
+            ("application/x-tar", "tar"),
+            ("application/x-7z-compressed", "7z"),
+            ("application/x-rar-compressed", "rar"),
+            ("image/jpeg", "jpeg"),
+            ("image/png", "png"),
+            ("image/gif", "gif"),
+            ("image/webp", "webp"),
+            ("image/svg+xml", "svg"),
+            ("video/mp4", "mp4"),
+            ("video/webm", "webm"),
+            ("audio/mpeg", "mp3"),
+            ("audio/ogg", "ogg"),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "docx",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "xlsx",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "pptx",
+            ),
+            ("application/vnd.android.package-archive", "apk"),
+        ];
+        for (ct, ext) in cases {
+            assert_eq!(canonical_extension_for_mime(ct), Some(ext), "{ct}");
+            assert_eq!(
+                sanitize_filename("doc.md_junk", Some(ct)),
+                format!("doc.{ext}"),
+                "{ct}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_extension_handles_params_fallback_and_unknown_types() {
+        assert_eq!(
+            canonical_extension_for_mime("text/plain; charset=utf-8"),
+            Some("txt")
+        );
+        assert_eq!(canonical_extension_for_mime("  image/png  "), Some("png"));
+        assert!(canonical_extension_for_mime("image/bmp").is_some());
+        assert_eq!(
+            canonical_extension_for_mime("application/x-nonexistent-zzz"),
+            None
+        );
+        // Unknown content type leaves the matched extension untouched.
+        assert_eq!(
+            sanitize_filename("pic.png_1", Some("application/x-nonexistent-zzz")),
+            "pic.png"
+        );
+        // Matching extension (case-insensitive) is kept as-is.
+        assert_eq!(sanitize_filename("Pic.PNG_1", Some("image/png")), "Pic.PNG");
+    }
+
+    #[test]
+    fn extension_junk_requires_known_extension_and_separator() {
+        // Unknown extension: untouched.
+        assert_eq!(sanitize_filename("a.xyz_1", None), "a.xyz_1");
+        // Known extension but no trailing separator character.
+        assert_eq!(sanitize_filename("a.png", None), "a.png");
+        assert_eq!(sanitize_filename("a.png-1", None), "a.png-1");
+        // Leading-dot stem (index 0) is never treated as a match; dots stripped first anyway.
+        assert_eq!(sanitize_filename("a.PNG+b", None), "a.PNG");
+        // Multibyte text right after a dot does not panic.
+        assert_eq!(
+            sanitize_filename("a.\u{e9}\u{e9}\u{e9}", None),
+            "a.\u{e9}\u{e9}\u{e9}"
+        );
+        // First junk candidate wins.
+        assert_eq!(sanitize_filename("a.js_b.png_c", None), "a.js");
+    }
+
+    #[test]
+    fn truncation_handles_long_extensions_and_no_extension() {
+        let no_ext = "b".repeat(400);
+        assert_eq!(sanitize_filename(&no_ext, None).len(), 255);
+
+        // Extension itself longer than the limit is truncated on its own.
+        let long_ext = format!("x.{}", "e".repeat(300));
+        let out = sanitize_filename(&long_ext, None);
+        assert_eq!(out.len(), 255);
+        assert!(out.starts_with(".e"));
+
+        // Trailing dot is not an extension.
+        let trailing = format!("{}.", "c".repeat(300));
+        let out = sanitize_filename(&trailing, None);
+        assert_eq!(out.len(), 255);
+
+        // Short names are untouched.
+        assert_eq!(truncate_filename("short.txt", 255), "short.txt");
+    }
+
+    #[test]
+    fn valid_utf8_byteslice_never_splits_codepoints() {
+        assert_eq!(valid_utf8_byteslice("abc", 10), "abc");
+        assert_eq!(valid_utf8_byteslice("abc", 2), "ab");
+        assert_eq!(valid_utf8_byteslice("\u{e9}\u{e9}", 3), "\u{e9}");
+        assert_eq!(valid_utf8_byteslice("\u{1F680}", 3), "");
     }
 }

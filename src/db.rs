@@ -547,4 +547,784 @@ mod tests {
         );
         tx2.commit().await.unwrap();
     }
+
+    fn test_encryptor() -> ArEncryptor {
+        ArEncryptor::new(
+            "11111111111111111111111111111111",
+            "33333333333333333333333333333333",
+        )
+    }
+
+    #[tokio::test]
+    async fn user_row_helpers_quota_and_email_rules() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let admin = users::create_user_direct(
+            db.pool(),
+            "  Boss@Example.COM ",
+            "BossPass1234!",
+            "admin",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(admin.email_address, "boss@example.com");
+        assert!(admin.is_admin());
+        assert!(!admin.is_banned());
+        assert!(admin.authenticate("BossPass1234!"));
+        assert!(!admin.authenticate("wrong"));
+        assert_eq!(admin.effective_disk_quota(100), 100);
+        assert_eq!(admin.storage_remaining(30, 100), 70);
+        assert_eq!(admin.storage_remaining(300, 100), 0);
+        assert!(admin.can_upload(90, 10, 100, 0));
+        assert!(!admin.can_upload(90, 11, 100, 0));
+        assert!(admin.can_upload(90, 20, 100, 10));
+
+        let neg = users::create_user_direct(
+            db.pool(),
+            "neg@example.com",
+            "NegPass1234!",
+            "user",
+            Some(-5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(neg.effective_disk_quota(777), 777);
+        let custom = users::create_user_direct(
+            db.pool(),
+            "cust@example.com",
+            "CustPass1234!",
+            "user",
+            Some(50),
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom.effective_disk_quota(777), 50);
+
+        assert!(!users::is_sole_admin(db.pool(), &custom).await.unwrap());
+        assert!(users::is_sole_admin(db.pool(), &admin).await.unwrap());
+        assert_eq!(users::count_admins(db.pool()).await.unwrap(), 1);
+        assert_eq!(users::count_users(db.pool()).await.unwrap(), 3);
+
+        // Lookup normalizes the email.
+        let found = users::find_by_email(db.pool(), " CUST@example.com ")
+            .await
+            .unwrap();
+        assert_eq!(found.unwrap().id, custom.id);
+        assert!(
+            users::find_by_email(db.pool(), "nobody@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            users::find_by_id(db.pool(), 99_999)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn create_user_direct_validates_and_rejects_duplicates() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        assert!(matches!(
+            users::create_user_direct(db.pool(), "not-an-email", "Pass12345678!", "user", None)
+                .await,
+            Err(crate::error::AppError::Validation(_))
+        ));
+        assert!(matches!(
+            users::create_user_direct(db.pool(), "a@example.com", "Pass12345678!", "root", None).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("Role")
+        ));
+        users::create_user_direct(db.pool(), "a@example.com", "Pass12345678!", "user", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            users::create_user_direct(db.pool(), "A@example.com", "Pass12345678!", "user", None).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("already been taken")
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_first_admin_validates_and_only_succeeds_once() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        assert!(matches!(
+            users::create_first_admin(&db, "   ", "AdminPass1234!").await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("blank")
+        ));
+        assert!(matches!(
+            users::create_first_admin(&db, "bad@@x", "AdminPass1234!").await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("invalid")
+        ));
+        users::create_first_admin(&db, "first@example.com", "AdminPass1234!")
+            .await
+            .unwrap();
+        assert!(matches!(
+            users::create_first_admin(&db, "second@example.com", "AdminPass1234!").await,
+            Err(crate::error::AppError::Conflict(_))
+        ));
+        assert_eq!(users::count_users(db.pool()).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn register_with_invitation_guards_terms_email_duplicates_and_invitation_state() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let admin = users::create_first_admin(&db, "admin@example.com", "AdminPass1234!")
+            .await
+            .unwrap();
+        let inv = invitations::create(db.pool(), admin.id, SqliteTimestamp::now().add_hours(1))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            users::register_with_invitation(&db, &inv.code, "u@example.com", "UserPass1234!", false).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("Terms")
+        ));
+        assert!(matches!(
+            users::register_with_invitation(&db, &inv.code, " ", "UserPass1234!", true).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("blank")
+        ));
+        assert!(matches!(
+            users::register_with_invitation(&db, &inv.code, "nope", "UserPass1234!", true).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("invalid")
+        ));
+        // Duplicate email (admin's) is rejected and the invitation stays unused.
+        assert!(matches!(
+            users::register_with_invitation(&db, &inv.code, "ADMIN@example.com", "UserPass1234!", true).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("already been taken")
+        ));
+        assert!(
+            invitations::find_by_id(db.pool(), inv.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .used_by_id
+                .is_none()
+        );
+
+        // Unknown code: user insert is rolled back.
+        assert!(
+            users::register_with_invitation(&db, "bogus", "u@example.com", "UserPass1234!", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            users::find_by_email(db.pool(), "u@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let user =
+            users::register_with_invitation(&db, &inv.code, "u@example.com", "UserPass1234!", true)
+                .await
+                .unwrap();
+        assert_eq!(user.role, "user");
+        assert!(user.terms_accepted_at.is_some());
+
+        // Reuse of a redeemed invitation fails and rolls back the second user.
+        assert!(
+            users::register_with_invitation(&db, &inv.code, "v@example.com", "UserPass1234!", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            users::find_by_email(db.pool(), "v@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Expired invitation.
+        let expired =
+            invitations::create(db.pool(), admin.id, SqliteTimestamp::now().add_hours(-1))
+                .await
+                .unwrap();
+        assert!(
+            users::register_with_invitation(
+                &db,
+                &expired.code,
+                "w@example.com",
+                "UserPass1234!",
+                true
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn invitation_status_lifecycle_listing_and_delete() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let admin = users::create_first_admin(&db, "admin@example.com", "AdminPass1234!")
+            .await
+            .unwrap();
+        let now = SqliteTimestamp::now();
+        let pending = invitations::create(db.pool(), admin.id, now.add_hours(2))
+            .await
+            .unwrap();
+        let expired = invitations::create(db.pool(), admin.id, now.add_hours(-2))
+            .await
+            .unwrap();
+        let to_use = invitations::create(db.pool(), admin.id, now.add_hours(2))
+            .await
+            .unwrap();
+
+        assert!(pending.is_pending(now));
+        assert!(!pending.is_used());
+        assert!(!pending.is_expired(now));
+        assert_eq!(pending.status(now), "pending");
+        assert!(expired.is_expired(now));
+        assert!(!expired.is_pending(now));
+        assert_eq!(expired.status(now), "expired");
+
+        users::register_with_invitation(&db, &to_use.code, "u@example.com", "UserPass1234!", true)
+            .await
+            .unwrap();
+
+        let by_code = invitations::find_by_code(db.pool(), &to_use.code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(by_code.is_used());
+        assert!(!by_code.is_pending(now));
+        assert!(!by_code.is_expired(now));
+        assert_eq!(by_code.status(now), "used");
+        assert!(
+            invitations::find_by_code(db.pool(), "missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            invitations::find_by_id(db.pool(), 99_999)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let all = invitations::list_all_with_used_by(db.pool()).await.unwrap();
+        assert_eq!(all.len(), 3);
+        let used = all.iter().find(|i| i.id == to_use.id).unwrap();
+        assert_eq!(used.used_by_email.as_deref(), Some("u@example.com"));
+        assert_eq!(used.status(now), "used");
+        assert_eq!(
+            all.iter().find(|i| i.id == pending.id).unwrap().status(now),
+            "pending"
+        );
+        let exp = all.iter().find(|i| i.id == expired.id).unwrap();
+        assert_eq!(exp.status(now), "expired");
+        assert!(exp.used_by_email.is_none());
+
+        assert!(invitations::delete(db.pool(), pending.id).await.unwrap());
+        assert!(!invitations::delete(db.pool(), pending.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn password_updates_and_resets_revoke_sessions_and_check_salt() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let user =
+            users::create_user_direct(db.pool(), "pw@example.com", "OldPass12345!", "user", None)
+                .await
+                .unwrap();
+        sessions::create(db.pool(), user.id, None, None, 24)
+            .await
+            .unwrap();
+
+        let digest = users::update_password(db.pool(), user.id, "NewPass12345!")
+            .await
+            .unwrap();
+        let reloaded = users::find_by_id(db.pool(), user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.password_digest, digest);
+        assert!(reloaded.authenticate("NewPass12345!"));
+        assert!(!reloaded.authenticate("OldPass12345!"));
+
+        // admin_reset_password: missing user -> false; existing -> revokes sessions.
+        assert!(
+            !users::admin_reset_password(&db, 99_999, "Whatever12345!")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            sessions::list_for_user(db.pool(), user.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            users::admin_reset_password(&db, user.id, "Reset12345678!")
+                .await
+                .unwrap()
+        );
+        assert!(
+            sessions::list_for_user(db.pool(), user.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let reloaded = users::find_by_id(db.pool(), user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reloaded.authenticate("Reset12345678!"));
+
+        // Salt-checked reset.
+        let salt =
+            crate::crypto::passwords::password_salt_tail_10(&reloaded.password_digest).unwrap();
+        let new_digest = crate::crypto::passwords::hash_password("Final12345678!").unwrap();
+        let now = SqliteTimestamp::now();
+        sessions::create(db.pool(), user.id, None, None, 24)
+            .await
+            .unwrap();
+        assert!(
+            !users::reset_password_with_salt_and_revoke_sessions(
+                &db,
+                user.id,
+                "wrongsalt!",
+                &new_digest,
+                now
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !users::reset_password_with_salt_and_revoke_sessions(
+                &db,
+                99_999,
+                salt,
+                &new_digest,
+                now
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            sessions::list_for_user(db.pool(), user.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            users::reset_password_with_salt_and_revoke_sessions(
+                &db,
+                user.id,
+                salt,
+                &new_digest,
+                now
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            sessions::list_for_user(db.pool(), user.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Token salt is consumed: replay fails.
+        assert!(
+            !users::reset_password_with_salt_and_revoke_sessions(
+                &db,
+                user.id,
+                salt,
+                &new_digest,
+                now
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            users::find_by_id(db.pool(), user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .authenticate("Final12345678!")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_admin_fields_validates_and_guards_last_admin_and_uniqueness() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let admin = users::create_first_admin(&db, "admin@example.com", "AdminPass1234!")
+            .await
+            .unwrap();
+        let other = users::create_user_direct(
+            db.pool(),
+            "other@example.com",
+            "OtherPass1234!",
+            "user",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            users::update_admin_fields(&db, other.id, "bad", "user", None).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("invalid")
+        ));
+        assert!(matches!(
+            users::update_admin_fields(&db, other.id, " ", "user", None).await,
+            Err(crate::error::AppError::Validation(_))
+        ));
+        assert!(matches!(
+            users::update_admin_fields(&db, other.id, "other@example.com", "god", None).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("Role")
+        ));
+        assert!(matches!(
+            users::update_admin_fields(&db, 99_999, "x@example.com", "user", None).await,
+            Err(crate::error::AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            users::update_admin_fields(&db, other.id, "admin@example.com", "user", None).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("already been taken")
+        ));
+        assert!(matches!(
+            users::update_admin_fields(&db, admin.id, "admin@example.com", "user", None).await,
+            Err(crate::error::AppError::Forbidden(_))
+        ));
+
+        let updated =
+            users::update_admin_fields(&db, other.id, "New@Example.com", "admin", Some(1234))
+                .await
+                .unwrap();
+        assert_eq!(updated.email_address, "new@example.com");
+        assert_eq!(updated.role, "admin");
+        assert_eq!(updated.disk_quota_bytes, Some(1234));
+
+        // With two admins, demotion is now allowed.
+        let demoted = users::update_admin_fields(&db, admin.id, "admin@example.com", "user", None)
+            .await
+            .unwrap();
+        assert_eq!(demoted.role, "user");
+    }
+
+    #[tokio::test]
+    async fn otp_verification_rejects_missing_blank_and_wrong_codes_then_disable_clears_state() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let enc = test_encryptor();
+        let user =
+            users::create_user_direct(db.pool(), "otp@example.com", "OtpPass12345!", "user", None)
+                .await
+                .unwrap();
+        let secret = "JBSWY3DPEHPK3PXP";
+        let now = jiff::Timestamp::from_second(1_700_000_105).unwrap();
+        let code = generate_totp_code_at(secret, 1_700_000_100).unwrap();
+
+        // No secret stored yet / unknown user.
+        assert!(
+            !users::verify_and_consume_otp(&db, user.id, &enc, &code, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !users::verify_and_consume_otp(&db, 99_999, &enc, &code, now)
+                .await
+                .unwrap()
+        );
+
+        // Blank stored secret.
+        sqlx::query(r#"UPDATE "users" SET "otp_secret" = '   ' WHERE "id" = ?"#)
+            .bind(user.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(
+            !users::verify_and_consume_otp(&db, user.id, &enc, &code, now)
+                .await
+                .unwrap()
+        );
+
+        users::save_encrypted_otp_secret(db.pool(), user.id, &enc, secret)
+            .await
+            .unwrap();
+        let stored = users::find_by_id(db.pool(), user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored.otp_secret.as_deref(), Some(secret));
+        assert!(
+            !users::verify_and_consume_otp(&db, user.id, &enc, "000000", now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            users::verify_and_consume_otp(&db, user.id, &enc, &code, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            users::find_by_id(db.pool(), user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_otp_at
+                .is_some()
+        );
+
+        users::enable_otp(db.pool(), user.id).await.unwrap();
+        assert!(
+            users::find_by_id(db.pool(), user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .otp_required
+        );
+        users::disable_otp(db.pool(), user.id).await.unwrap();
+        let after = users::find_by_id(db.pool(), user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!after.otp_required);
+        assert!(after.otp_secret.is_none());
+        assert!(after.last_otp_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn ban_and_delete_report_missing_users_and_unban_clears_state() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        assert!(matches!(
+            users::ban_user(&db, 99_999).await,
+            Err(crate::error::AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            users::delete_user_cascade(&db, 99_999, None).await,
+            Err(crate::error::AppError::NotFound(_))
+        ));
+
+        let admin = users::create_first_admin(&db, "admin@example.com", "AdminPass1234!")
+            .await
+            .unwrap();
+        let user =
+            users::create_user_direct(db.pool(), "u@example.com", "UserPass12345!", "user", None)
+                .await
+                .unwrap();
+        assert!(matches!(
+            users::delete_user_cascade(&db, admin.id, None).await,
+            Err(crate::error::AppError::Forbidden(_))
+        ));
+
+        users::ban_user(&db, user.id).await.unwrap();
+        let banned = users::find_by_id(db.pool(), user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(banned.is_banned());
+        assert!(banned.banned_at.is_some());
+        users::unban_user(db.pool(), user.id).await.unwrap();
+        let unbanned = users::find_by_id(db.pool(), user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!unbanned.is_banned());
+        assert!(unbanned.banned_at.is_none());
+
+        // Deleting without storage root returns no blob keys for a file-less user.
+        assert_eq!(
+            users::delete_user_cascade(&db, user.id, None)
+                .await
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(
+            users::find_by_id(db.pool(), user.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_summaries_aggregate_files_and_storage_used() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let user =
+            users::create_user_direct(db.pool(), "s@example.com", "SumPass123456!", "user", None)
+                .await
+                .unwrap();
+        users::create_user_direct(
+            db.pool(),
+            "empty@example.com",
+            "SumPass123456!",
+            "user",
+            None,
+        )
+        .await
+        .unwrap();
+        shared_files::create_with_blob(
+            &db,
+            &CreateSharedFileInput {
+                user_id: user.id,
+                original_filename: "a.pdf",
+                content_type: "application/pdf",
+                file_size: 2048,
+                max_downloads: NumericInput::Value(5),
+                ttl_hours: NumericInput::Value(1),
+                blob_key: "key0000000000000000000000010",
+                blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
+                service_name: "local",
+                default_disk_quota_bytes: 5_368_709_120,
+                disk_quota_grace_bytes: 0,
+                max_upload_size_bytes: 1_073_741_824,
+                max_active_files_per_user: 10,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(users::storage_used(db.pool(), user.id).await.unwrap(), 2048);
+        assert_eq!(users::storage_used(db.pool(), 99_999).await.unwrap(), 0);
+        let summaries = users::list_admin_summaries(db.pool()).await.unwrap();
+        assert_eq!(summaries.len(), 2);
+        let s = summaries.iter().find(|s| s.id == user.id).unwrap();
+        assert_eq!((s.files_count, s.total_storage), (1, 2048));
+        let e = summaries.iter().find(|s| s.id != user.id).unwrap();
+        assert_eq!((e.files_count, e.total_storage), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn webauthn_credentials_crud_validation_and_ownership_scoping() {
+        let db = DbPool::connect_in_memory().await.unwrap();
+        let a =
+            users::create_user_direct(db.pool(), "a@example.com", "APass12345678!", "user", None)
+                .await
+                .unwrap();
+        let b =
+            users::create_user_direct(db.pool(), "b@example.com", "BPass12345678!", "user", None)
+                .await
+                .unwrap();
+        let pool = db.pool();
+
+        assert!(matches!(
+            webauthn_credentials::create(pool, a.id, "  ", "pk", None, 0).await,
+            Err(crate::error::AppError::Validation(_))
+        ));
+        assert!(matches!(
+            webauthn_credentials::create(pool, a.id, "ext", "", None, 0).await,
+            Err(crate::error::AppError::Validation(_))
+        ));
+        assert!(matches!(
+            webauthn_credentials::create(pool, a.id, "ext", "pk", None, -1).await,
+            Err(crate::error::AppError::Validation(m)) if m.contains("sign_count")
+        ));
+
+        assert!(
+            !webauthn_credentials::has_passkeys(pool, a.id)
+                .await
+                .unwrap()
+        );
+        let c1 = webauthn_credentials::create(pool, a.id, "ext1", "pk1", Some("  Laptop  "), 3)
+            .await
+            .unwrap();
+        assert_eq!(c1.nickname.as_deref(), Some("Laptop"));
+        assert_eq!(c1.sign_count, 3);
+        let c2 = webauthn_credentials::create(pool, a.id, "ext2", "pk2", Some("   "), 0)
+            .await
+            .unwrap();
+        assert_eq!(c2.nickname.as_deref(), Some("Passkey"));
+        let c3 = webauthn_credentials::create(pool, a.id, "ext3", "pk3", None, 0)
+            .await
+            .unwrap();
+        assert_eq!(c3.nickname.as_deref(), Some("Passkey"));
+
+        assert!(matches!(
+            webauthn_credentials::create(pool, b.id, "ext1", "pkx", None, 0).await,
+            Err(crate::error::AppError::Conflict(_))
+        ));
+
+        assert!(
+            webauthn_credentials::has_passkeys(pool, a.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !webauthn_credentials::has_passkeys(pool, b.id)
+                .await
+                .unwrap()
+        );
+
+        let found = webauthn_credentials::find_by_external_id(pool, "ext2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, c2.id);
+        assert!(
+            webauthn_credentials::find_by_external_id(pool, "nope")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert!(
+            webauthn_credentials::find_by_id_for_user(pool, c1.id, a.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            webauthn_credentials::find_by_id_for_user(pool, c1.id, b.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            webauthn_credentials::list_for_user(pool, a.id)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            webauthn_credentials::list_for_user(pool, b.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            webauthn_credentials::list_external_ids_for_user(pool, a.id, 2)
+                .await
+                .unwrap(),
+            vec!["ext1".to_owned(), "ext2".to_owned()]
+        );
+
+        assert!(
+            webauthn_credentials::update_sign_count(pool, c1.id, 9)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !webauthn_credentials::update_sign_count(pool, 99_999, 9)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            webauthn_credentials::find_by_external_id(pool, "ext1")
+                .await
+                .unwrap()
+                .unwrap()
+                .sign_count,
+            9
+        );
+
+        // Another user cannot delete it.
+        assert!(
+            !webauthn_credentials::delete_for_user(pool, c1.id, b.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            webauthn_credentials::delete_for_user(pool, c1.id, a.id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !webauthn_credentials::delete_for_user(pool, c1.id, a.id)
+                .await
+                .unwrap()
+        );
+    }
 }

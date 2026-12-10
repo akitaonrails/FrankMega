@@ -5,6 +5,7 @@ use futures_util::StreamExt;
 use http_body::Frame;
 use http_body_util::StreamBody;
 use jiff::Timestamp;
+use std::fmt::Write as _;
 use topcoat::{
     Result as TopcoatResult,
     context::{Cx, context},
@@ -216,7 +217,7 @@ pub fn content_disposition(disposition: &str, filename: &str) -> String {
             if b.is_ascii_alphanumeric() || allowed.contains(&b) {
                 out.push(char::from(b));
             } else {
-                out.push_str(&format!("%{b:02X}"));
+                let _ = write!(out, "%{b:02X}");
             }
         }
         out

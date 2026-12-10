@@ -7,7 +7,7 @@ use subtle::ConstantTimeEq;
 
 const BASE36_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// Matches Ruby `SecureRandom.urlsafe_base64(n)` (unpadded Base64URL).
+/// Matches Ruby `SecureRandom.urlsafe_base64(n)` (unpadded `Base64URL`).
 /// - `n = 16` -> 22 chars (`invitations.code`)
 /// - `n = 24` -> 32 chars (`shared_files.download_hash`, `chunked_uploads` ID)
 pub fn urlsafe_base64(n_bytes: usize) -> String {

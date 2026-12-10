@@ -160,7 +160,7 @@ impl WebauthnService {
     }
 
     /// Generates top-level `PublicKeyCredentialRequestOptions` JSON with **always 5**
-    /// `allowCredentials` entries (real external_ids padded with deterministic SHA-256 dummy IDs)
+    /// `allowCredentials` entries (real `external_ids` padded with deterministic SHA-256 dummy IDs)
     /// along with `(challenge_b64url, serialized_authentication_state)`.
     pub fn start_authentication(
         &self,
@@ -274,8 +274,8 @@ mod tests {
             .start_registration(42, "alice@example.com", &existing)
             .unwrap();
 
-        assert!(!reg_chal.is_empty());
-        assert!(!reg_state.is_empty());
+        assert_ne!(reg_chal, "");
+        assert_ne!(reg_state, "");
         // Must be top-level (NOT wrapped in `{ "publicKey": ... }`)
         assert!(reg_json.get("publicKey").is_none());
         assert_eq!(reg_json["challenge"], reg_chal);
@@ -310,5 +310,259 @@ mod tests {
         assert_eq!(auth_json["allowCredentials"][0]["id"], "ZXhpc3Rpbmc=");
         // Compact server state in cookie (empty credentials list)
         assert!(auth_state.len() < 250, "got len {}", auth_state.len());
+    }
+
+    struct SoftAuthenticator {
+        key: p256::ecdsa::SigningKey,
+        cred_id: Vec<u8>,
+    }
+
+    const TEST_RP: &str = "mega.akitando.io";
+    const TEST_ORIGIN: &str = "https://mega.akitando.io";
+
+    impl SoftAuthenticator {
+        fn new(seed: u8) -> Self {
+            Self {
+                key: p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap(),
+                cred_id: (seed..seed + 32).collect(),
+            }
+        }
+
+        fn b64(bytes: &[u8]) -> String {
+            URL_SAFE_NO_PAD.encode(bytes)
+        }
+
+        fn client_data(kind: &str, challenge: &str) -> Vec<u8> {
+            serde_json::to_vec(&json!({
+                "type": kind,
+                "challenge": challenge,
+                "origin": TEST_ORIGIN,
+                "crossOrigin": false,
+            }))
+            .unwrap()
+        }
+
+        fn auth_data_prefix(flags: u8, counter: u32) -> Vec<u8> {
+            use sha2::Digest;
+            let mut data = sha2::Sha256::digest(TEST_RP.as_bytes()).to_vec();
+            data.push(flags);
+            data.extend_from_slice(&counter.to_be_bytes());
+            data
+        }
+
+        fn cose_public_key(&self) -> Vec<u8> {
+            use serde_cbor_2::Value;
+            let point = self.key.verifying_key().to_sec1_point(false);
+            let xy = &point.as_bytes()[1..];
+            let cose = Value::Map(
+                [
+                    (Value::Integer(1), Value::Integer(2)),
+                    (Value::Integer(3), Value::Integer(-7)),
+                    (Value::Integer(-1), Value::Integer(1)),
+                    (Value::Integer(-2), Value::Bytes(xy[..32].to_vec())),
+                    (Value::Integer(-3), Value::Bytes(xy[32..].to_vec())),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            serde_cbor_2::to_vec(&cose).unwrap()
+        }
+
+        fn register(&self, challenge: &str) -> JsonValue {
+            use serde_cbor_2::Value;
+            // UP | UV | AT
+            let mut auth_data = Self::auth_data_prefix(0x45, 0);
+            auth_data.extend_from_slice(&[0u8; 16]);
+            auth_data.extend_from_slice(&u16::try_from(self.cred_id.len()).unwrap().to_be_bytes());
+            auth_data.extend_from_slice(&self.cred_id);
+            auth_data.extend_from_slice(&self.cose_public_key());
+            let attestation = Value::Map(
+                [
+                    (Value::Text("fmt".into()), Value::Text("none".into())),
+                    (
+                        Value::Text("attStmt".into()),
+                        Value::Map(std::collections::BTreeMap::default()),
+                    ),
+                    (Value::Text("authData".into()), Value::Bytes(auth_data)),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            json!({
+                "id": Self::b64(&self.cred_id),
+                "rawId": Self::b64(&self.cred_id),
+                "type": "public-key",
+                "response": {
+                    "attestationObject": Self::b64(&serde_cbor_2::to_vec(&attestation).unwrap()),
+                    "clientDataJSON": Self::b64(&Self::client_data("webauthn.create", challenge)),
+                },
+            })
+        }
+
+        fn assert(&self, challenge: &str, flags: u8, counter: u32) -> JsonValue {
+            use p256::ecdsa::{Signature, signature::Signer};
+            use sha2::Digest;
+            let client_data = Self::client_data("webauthn.get", challenge);
+            let auth_data = Self::auth_data_prefix(flags, counter);
+            let mut signed = auth_data.clone();
+            signed.extend_from_slice(&sha2::Sha256::digest(&client_data));
+            let sig: Signature = self.key.sign(&signed);
+            json!({
+                "id": Self::b64(&self.cred_id),
+                "rawId": Self::b64(&self.cred_id),
+                "type": "public-key",
+                "response": {
+                    "authenticatorData": Self::b64(&auth_data),
+                    "clientDataJSON": Self::b64(&client_data),
+                    "signature": Self::b64(sig.to_der().as_bytes()),
+                },
+            })
+        }
+    }
+
+    fn service() -> WebauthnService {
+        WebauthnService::new(TEST_RP, &Url::parse(TEST_ORIGIN).unwrap())
+    }
+
+    #[test]
+    fn rp_id_accessor_and_start_registration_skips_undecodable_excludes() {
+        let svc = service();
+        assert_eq!(svc.rp_id(), TEST_RP);
+
+        let (opts, _, _) = svc.start_registration(7, "bob@example.com", &[]).unwrap();
+        assert_eq!(opts["excludeCredentials"].as_array().unwrap().len(), 0);
+        assert!(opts["extensions"].is_object());
+
+        // Undecodable ids are dropped from the core's exclude list but still echoed in JSON.
+        let bad = vec!["!!not base64!!".to_owned()];
+        let (opts, _, _) = svc.start_registration(7, "bob@example.com", &bad).unwrap();
+        assert_eq!(opts["excludeCredentials"][0]["id"], "!!not base64!!");
+    }
+
+    #[test]
+    fn start_authentication_pads_to_five_deterministically_and_caps_real_ids() {
+        let svc = service();
+        let (a, _, _) = svc.start_authentication("Eve@Example.com ", &[]).unwrap();
+        let (b, _, _) = svc.start_authentication("eve@example.com", &[]).unwrap();
+        assert_eq!(a["allowCredentials"], b["allowCredentials"]);
+        assert_eq!(a["allowCredentials"].as_array().unwrap().len(), 5);
+        assert_eq!(a["timeout"], WEBAUTHN_TIMEOUT_MS);
+
+        let many: Vec<String> = (0..8).map(|i| format!("id{i}")).collect();
+        let (c, _, _) = svc.start_authentication("eve@example.com", &many).unwrap();
+        assert_eq!(c["allowCredentials"].as_array().unwrap().len(), 5);
+        assert_eq!(c["allowCredentials"][4]["id"], "id4");
+    }
+
+    #[test]
+    fn finish_registration_rejects_bad_state_payload_and_challenge_mismatch() {
+        let svc = service();
+        let auth = SoftAuthenticator::new(11);
+        let (_, challenge, state) = svc.start_registration(1, "a@example.com", &[]).unwrap();
+        let cred = auth.register(&challenge);
+
+        assert!(matches!(
+            svc.finish_registration(&cred, "not json"),
+            Err(AppError::Validation(m)) if m.contains("registration challenge state")
+        ));
+        assert!(matches!(
+            svc.finish_registration(&json!({"id": 1}), &state),
+            Err(AppError::Validation(m)) if m.contains("credential payload")
+        ));
+        let wrong = auth.register("d3JvbmctY2hhbGxlbmdl");
+        assert!(matches!(
+            svc.finish_registration(&wrong, &state),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn registration_then_assertion_round_trip_enforces_sign_count_progression() {
+        let svc = service();
+        let auth = SoftAuthenticator::new(21);
+        let (_, challenge, state) = svc.start_registration(1, "a@example.com", &[]).unwrap();
+        let (ext_id, public_key, count) = svc
+            .finish_registration(&auth.register(&challenge), &state)
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(ext_id, encode_external_id(&auth.cred_id));
+
+        // First login: counter 0 -> 5 accepted.
+        let (_, chal, st) = svc
+            .start_authentication("a@example.com", std::slice::from_ref(&ext_id))
+            .unwrap();
+        let (pkc, lookup) = WebauthnService::parse_assertion(&auth.assert(&chal, 0x05, 5)).unwrap();
+        assert_eq!(lookup, ext_id);
+        assert_eq!(
+            svc.verify_assertion(&pkc, &st, &ext_id, &public_key, 0)
+                .unwrap(),
+            5
+        );
+
+        // Replay: authenticator counter equals stored counter.
+        let (_, chal, st) = svc
+            .start_authentication("a@example.com", std::slice::from_ref(&ext_id))
+            .unwrap();
+        let (pkc, _) = WebauthnService::parse_assertion(&auth.assert(&chal, 0x05, 5)).unwrap();
+        assert!(matches!(
+            svc.verify_assertion(&pkc, &st, &ext_id, &public_key, 5),
+            Err(AppError::Validation(_))
+        ));
+
+        // Counter 0 with stored 0 is allowed (authenticators without counters).
+        let (_, chal, st) = svc
+            .start_authentication("a@example.com", std::slice::from_ref(&ext_id))
+            .unwrap();
+        let (pkc, _) = WebauthnService::parse_assertion(&auth.assert(&chal, 0x05, 0)).unwrap();
+        assert_eq!(
+            svc.verify_assertion(&pkc, &st, &ext_id, &public_key, 0)
+                .unwrap(),
+            0
+        );
+
+        // Missing user verification flag is rejected.
+        let (_, chal, st) = svc
+            .start_authentication("a@example.com", std::slice::from_ref(&ext_id))
+            .unwrap();
+        let (pkc, _) = WebauthnService::parse_assertion(&auth.assert(&chal, 0x01, 9)).unwrap();
+        assert!(matches!(
+            svc.verify_assertion(&pkc, &st, &ext_id, &public_key, 0),
+            Err(AppError::Validation(_))
+        ));
+
+        // Assertion for a stale challenge fails signature/challenge check.
+        let (_, _, other_state) = svc.start_authentication("a@example.com", &[]).unwrap();
+        let (pkc, _) = WebauthnService::parse_assertion(&auth.assert(&chal, 0x05, 9)).unwrap();
+        assert!(matches!(
+            svc.verify_assertion(&pkc, &other_state, &ext_id, &public_key, 0),
+            Err(AppError::Validation(m)) if m.contains("assertion failed")
+        ));
+
+        // A different key's public key cannot verify the assertion.
+        let other = SoftAuthenticator::new(33);
+        let other_pk = URL_SAFE_NO_PAD.encode(other.cose_public_key());
+        assert!(
+            svc.verify_assertion(&pkc, &st, &ext_id, &other_pk, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_and_verify_assertion_reject_malformed_inputs() {
+        assert!(matches!(
+            WebauthnService::parse_assertion(&json!({"id": "x"})),
+            Err(AppError::Validation(m)) if m.contains("assertion payload")
+        ));
+
+        let svc = service();
+        let auth = SoftAuthenticator::new(44);
+        let (_, chal, st) = svc.start_authentication("a@example.com", &[]).unwrap();
+        let (pkc, _) = WebauthnService::parse_assertion(&auth.assert(&chal, 0x05, 1)).unwrap();
+        assert!(matches!(
+            svc.verify_assertion(&pkc, "garbage", "ext", "pk", 0),
+            Err(AppError::Validation(m)) if m.contains("authentication challenge state")
+        ));
+        // Stored credential rows that cannot be hydrated surface as errors, not panics.
+        assert!(svc.verify_assertion(&pkc, &st, "ext", "!!!", 0).is_err());
     }
 }

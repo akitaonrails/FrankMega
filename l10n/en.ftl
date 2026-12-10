@@ -40,8 +40,6 @@ shared_actions_create = Create
 shared_actions_remove = Remove
 shared_actions_view = View
 shared_actions_copy = Copy
-shared_actions_download = Download
-
 # shared.confirm
 shared_confirm_delete_file = Delete this file?
 shared_confirm_delete_account = Are you sure you want to permanently delete your account? All your files and data will be destroyed. This cannot be undone.
@@ -114,7 +112,6 @@ profiles_show_two_factor_description = Add an extra layer of security to your ac
 profiles_show_enable_2fa = Enable 2FA
 profiles_show_passkeys = Passkeys
 profiles_show_add_passkey = Add Passkey
-profiles_show_passkey_password_hint = Your current password is required to manage passkeys.
 profiles_show_added_ago = Added { $time } ago
 profiles_show_no_passkeys = No passkeys registered. Add one for passwordless login.
 profiles_show_active_sessions = Active Sessions
@@ -149,7 +146,6 @@ uploads_chunked_errors_invalid_upload = Invalid upload.
 uploads_chunked_errors_not_found = Upload session was not found or has expired.
 uploads_chunked_errors_invalid_chunk = Invalid upload chunk.
 uploads_chunked_errors_missing_chunk = Upload chunk is missing.
-uploads_chunked_errors_chunk_too_large = Upload chunk is too large.
 uploads_chunked_errors_chunk_size_mismatch = Upload chunk size does not match the expected size.
 uploads_chunked_errors_too_many_pending = Too many pending uploads.
 uploads_chunked_errors_pending_quota_exceeded = Pending uploads exceed your remaining storage quota.
@@ -190,13 +186,6 @@ downloads_show_video_not_supported = Your browser does not support video playbac
 downloads_show_audio_not_supported = Your browser does not support audio playback.
 
 # dashboard.index
-dashboard_index_heading = Dashboard
-dashboard_index_upload_file = Upload File
-dashboard_index_no_files = No files uploaded yet.
-dashboard_index_upload_first = Upload your first file
-dashboard_index_active_files = Active Files
-dashboard_index_expired_exhausted = Expired / Exhausted
-
 # admin.nav
 admin_nav_users = Users
 admin_nav_invitations = Invitations
@@ -213,7 +202,6 @@ admin_users_index_created = Created
 admin_users_index_actions = Actions
 
 # admin.users.show
-admin_users_show_heading = User Details
 admin_users_show_role = Role
 admin_users_show_status = Status
 admin_users_show_two_factor = 2FA
@@ -324,9 +312,6 @@ flash_webauthn_sessions_create_account_suspended = Account suspended.
 flash_webauthn_sessions_create_invalid_credential = Unable to authenticate with this passkey.
 
 # activerecord.errors.models
-activerecord_errors_models_user_attributes_terms_accepted_accepted = must be accepted
-activerecord_errors_models_shared_file_attributes_content_type_file_type_not_allowed = { $mime } is not an allowed file type
-activerecord_errors_models_shared_file_attributes_file_file_must_be_attached = must be attached
 activerecord_errors_models_shared_file_attributes_base_quota_exceeded = Upload would exceed your storage quota ({ $quota } limit)
 activerecord_errors_models_shared_file_attributes_base_file_limit_exceeded = Upload would exceed your active file limit
 

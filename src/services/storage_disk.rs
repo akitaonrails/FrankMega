@@ -288,15 +288,15 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            if !self.emitted_first {
-                self.emitted_first = true;
-                buf.put_slice(b"partial-chunk-before-failure");
-                std::task::Poll::Ready(Ok(()))
-            } else {
+            if self.emitted_first {
                 std::task::Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     "simulated client disconnect",
                 )))
+            } else {
+                self.emitted_first = true;
+                buf.put_slice(b"partial-chunk-before-failure");
+                std::task::Poll::Ready(Ok(()))
             }
         }
     }
@@ -311,12 +311,12 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            if !self.emitted_first {
+            if self.emitted_first {
+                std::task::Poll::Pending
+            } else {
                 self.emitted_first = true;
                 buf.put_slice(b"partial-chunk-before-cancellation");
                 std::task::Poll::Ready(Ok(()))
-            } else {
-                std::task::Poll::Pending
             }
         }
     }

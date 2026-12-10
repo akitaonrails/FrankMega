@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod chunked_uploads;
 pub mod downloads;
 pub mod fallback;
@@ -35,6 +36,7 @@ pub fn register_routes(builder: RouterBuilder) -> RouterBuilder {
         .route(static_icons::health_up)
         .route(static_icons::icon_png)
         .route(static_icons::icon_svg)
+        .route(static_icons::robots_txt)
         // First-run setup
         .route(setup::setup_new)
         .route(setup::setup_create)
@@ -84,7 +86,34 @@ pub fn register_routes(builder: RouterBuilder) -> RouterBuilder {
         .route(downloads::download_preview)
         // Real-time notifications (SSE)
         .route(notifications::notifications_stream)
-        // Auth-first catch-all
+        // Admin
+        .route(admin::admin_root)
+        .route(admin::admin_users_index)
+        .route(admin::admin_users_new)
+        .route(admin::admin_users_create)
+        .route(admin::admin_users_show)
+        .route(admin::admin_users_edit)
+        .route(admin::admin_users_update)
+        .route(admin::admin_users_destroy)
+        .route(admin::admin_users_ban)
+        .route(admin::admin_users_unban)
+        .route(admin::admin_users_reset_password)
+        .route(admin::admin_invitations_index)
+        .route(admin::admin_invitations_new)
+        .route(admin::admin_invitations_create)
+        .route(admin::admin_invitations_destroy)
+        .route(admin::admin_shared_files_index)
+        .route(admin::admin_shared_files_show)
+        .route(admin::admin_shared_files_destroy)
+        .route(admin::admin_mime_types_index)
+        .route(admin::admin_mime_types_new)
+        .route(admin::admin_mime_types_create)
+        .route(admin::admin_mime_types_destroy)
+        // Declared-but-unimplemented Rails actions (404 page) + auth-first catch-all
+        .route(fallback::session_action_not_found)
+        .route(fallback::session_edit_action_not_found)
+        .route(fallback::passwords_index_action_not_found)
+        .route(fallback::passwords_show_action_not_found)
         .route(fallback::root_unmatched_method)
         .route(fallback::catch_all_not_found)
 }
@@ -122,7 +151,7 @@ pub(crate) fn json_response(status: StatusCode, value: &JsonValue) -> Response {
     response_with(status, "application/json; charset=utf-8", Body::from(body))
 }
 
-/// Shared localized user email + password validation helper matching ActiveRecord `full_messages`.
+/// Shared localized user email + password validation helper matching `ActiveRecord` `full_messages`.
 pub(crate) fn collect_email_and_password_errors(
     cx: &Cx,
     raw_email: &str,

@@ -108,7 +108,7 @@ pub struct TestClient<'a> {
     pub extra_headers: Vec<(String, String)>,
 }
 
-impl<'a> TestClient<'a> {
+impl TestClient<'_> {
     pub fn with_host(mut self, host: &str) -> Self {
         self.host = host.to_owned();
         self
@@ -350,8 +350,7 @@ impl TestClient<'_> {
     ) -> TestResponse {
         let (ct, body) = multipart_body(parts);
         let headers: Vec<(&str, &str)> = csrf_header
-            .map(|t| vec![("x-csrf-token", t), ("accept", "application/json")])
-            .unwrap_or_default();
+            .map_or_default(|t| vec![("x-csrf-token", t), ("accept", "application/json")]);
         self.send(Method::POST, uri, Some(&ct), &headers, body)
             .await
     }

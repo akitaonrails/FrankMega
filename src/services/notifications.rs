@@ -21,7 +21,7 @@ pub enum NotificationEvent {
     UserDisconnected { user_id: i64 },
 }
 
-/// In-process `tokio::sync::broadcast` notification hub replacing ActionCable + SolidCable.
+/// In-process `tokio::sync::broadcast` notification hub replacing `ActionCable` + `SolidCable`.
 ///
 /// Publishes real-time file download events and immediate user session revocation events
 /// (on account ban or deletion) to active `/notifications/stream` SSE subscribers.

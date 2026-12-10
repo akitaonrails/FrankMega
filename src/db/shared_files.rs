@@ -124,7 +124,7 @@ pub enum NumericInput {
 }
 
 impl NumericInput {
-    /// Parses a form value like `Kernel#Float` + ActiveRecord integer cast: blanks are `Blank`,
+    /// Parses a form value like `Kernel#Float` + `ActiveRecord` integer cast: blanks are `Blank`,
     /// integers and finite decimals (truncated) are `Value`, anything else is `NotANumber`.
     pub fn parse(raw: Option<&str>) -> Self {
         let Some(trimmed) = raw.map(str::trim) else {

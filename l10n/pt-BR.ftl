@@ -40,8 +40,6 @@ shared_actions_create = Criar
 shared_actions_remove = Remover
 shared_actions_view = Ver
 shared_actions_copy = Copiar
-shared_actions_download = Baixar
-
 # shared.confirm
 shared_confirm_delete_file = Excluir este arquivo?
 shared_confirm_delete_account = Tem certeza que deseja excluir permanentemente sua conta? Todos os seus arquivos e dados serão destruídos. Esta ação não pode ser desfeita.
@@ -114,7 +112,6 @@ profiles_show_two_factor_description = Adicione uma camada extra de segurança �
 profiles_show_enable_2fa = Ativar 2FA
 profiles_show_passkeys = Passkeys
 profiles_show_add_passkey = Adicionar Passkey
-profiles_show_passkey_password_hint = Sua senha atual é obrigatória para gerenciar passkeys.
 profiles_show_added_ago = Adicionada há { $time }
 profiles_show_no_passkeys = Nenhuma passkey registrada. Adicione uma para login sem senha.
 profiles_show_active_sessions = Sessões Ativas
@@ -149,7 +146,6 @@ uploads_chunked_errors_invalid_upload = Envio inválido.
 uploads_chunked_errors_not_found = A sessão de envio não foi encontrada ou expirou.
 uploads_chunked_errors_invalid_chunk = Parte de envio inválida.
 uploads_chunked_errors_missing_chunk = A parte do envio está ausente.
-uploads_chunked_errors_chunk_too_large = A parte do envio é grande demais.
 uploads_chunked_errors_chunk_size_mismatch = O tamanho da parte do envio não corresponde ao tamanho esperado.
 uploads_chunked_errors_too_many_pending = Há muitos envios pendentes.
 uploads_chunked_errors_pending_quota_exceeded = Os envios pendentes excedem sua cota de armazenamento restante.
@@ -190,13 +186,6 @@ downloads_show_video_not_supported = Seu navegador não suporta reprodução de 
 downloads_show_audio_not_supported = Seu navegador não suporta reprodução de áudio.
 
 # dashboard.index
-dashboard_index_heading = Painel
-dashboard_index_upload_file = Enviar Arquivo
-dashboard_index_no_files = Nenhum arquivo enviado ainda.
-dashboard_index_upload_first = Envie seu primeiro arquivo
-dashboard_index_active_files = Arquivos Ativos
-dashboard_index_expired_exhausted = Expirados / Esgotados
-
 # admin.nav
 admin_nav_users = Usuários
 admin_nav_invitations = Convites
@@ -213,7 +202,6 @@ admin_users_index_created = Criado em
 admin_users_index_actions = Ações
 
 # admin.users.show
-admin_users_show_heading = Detalhes do Usuário
 admin_users_show_role = Papel
 admin_users_show_status = Status
 admin_users_show_two_factor = 2FA
@@ -324,9 +312,6 @@ flash_webauthn_sessions_create_account_suspended = Conta suspensa.
 flash_webauthn_sessions_create_invalid_credential = Não foi possível autenticar com esta passkey.
 
 # activerecord.errors.models
-activerecord_errors_models_user_attributes_terms_accepted_accepted = deve ser aceito
-activerecord_errors_models_shared_file_attributes_content_type_file_type_not_allowed = { $mime } não é um tipo de arquivo permitido
-activerecord_errors_models_shared_file_attributes_file_file_must_be_attached = deve ser anexado
 activerecord_errors_models_shared_file_attributes_base_quota_exceeded = O envio excederia sua cota de armazenamento (limite de { $quota })
 activerecord_errors_models_shared_file_attributes_base_file_limit_exceeded = O envio excederia seu limite de arquivos ativos
 

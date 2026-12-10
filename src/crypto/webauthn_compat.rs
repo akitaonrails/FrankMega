@@ -35,7 +35,7 @@ pub fn backup_flags_from_authenticator_data(authenticator_data_bytes: &[u8]) -> 
 /// Decodes a Rails `webauthn_credentials` row into a `webauthn-rs` `Credential`
 /// with explicit `backup_eligible` and `backup_state` flags:
 /// - `external_id`: strict standard Base64 (`Base64.strict_encode64(raw_id)`)
-/// - `public_key`: unpadded Base64URL (`WebAuthn::Encoders::Base64UrlEncoder`) of CBOR `COSE_Key`
+/// - `public_key`: unpadded `Base64URL` (`WebAuthn::Encoders::Base64UrlEncoder`) of CBOR `COSE_Key`
 /// - `sign_count`: integer counter
 pub fn hydrate_credential_with_backup_flags(
     external_id: &str,
@@ -134,7 +134,7 @@ pub fn dehydrate_passkey(passkey: &Passkey) -> AppResult<(String, String, i64)> 
 /// Extracts `(external_id, public_key, sign_count)` in exact Rails SQLite column encodings
 /// from a `webauthn-rs` `Credential`.
 /// - `external_id`: strict standard Base64 (`+`, `/`, `=`)
-/// - `public_key`: unpadded Base64URL (`-`, `_`, no `=`) of CBOR-encoded `COSE_Key`
+/// - `public_key`: unpadded `Base64URL` (`-`, `_`, no `=`) of CBOR-encoded `COSE_Key`
 pub fn dehydrate_credential(cred: &Credential) -> AppResult<(String, String, i64)> {
     let external_id = encode_external_id(&cred.cred_id);
     let cbor_val = cose_key_to_cbor(&cred.cred)?;
@@ -411,5 +411,239 @@ mod tests {
         .unwrap();
         assert!(!invalid_cred.backup_eligible);
         assert!(invalid_cred.backup_state);
+    }
+
+    const GX: [u8; 32] = [
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40,
+        0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98,
+        0xc2, 0x96,
+    ];
+    const GY: [u8; 32] = [
+        0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e,
+        0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf,
+        0x51, 0xf5,
+    ];
+
+    fn cose_map(entries: &[(i128, CborValue)]) -> String {
+        let map: BTreeMap<CborValue, CborValue> = entries
+            .iter()
+            .map(|(k, v)| (CborValue::Integer(*k), v.clone()))
+            .collect();
+        URL_SAFE_NO_PAD.encode(serde_cbor_2::to_vec(&CborValue::Map(map)).unwrap())
+    }
+
+    fn es256_entries() -> Vec<(i128, CborValue)> {
+        vec![
+            (1, CborValue::Integer(2)),
+            (3, CborValue::Integer(-7)),
+            (-1, CborValue::Integer(1)),
+            (-2, CborValue::Bytes(GX.to_vec())),
+            (-3, CborValue::Bytes(GY.to_vec())),
+        ]
+    }
+
+    fn es256_key() -> String {
+        cose_map(&es256_entries())
+    }
+
+    const EXT_ID: &str = "ECAwQA==";
+
+    #[test]
+    fn backup_flags_decode_each_bit_and_short_input() {
+        let with_flags = |f: u8| {
+            let mut d = vec![0_u8; 33];
+            d[32] = f;
+            backup_flags_from_authenticator_data(&d)
+        };
+        assert_eq!(with_flags(0x00), (false, false));
+        assert_eq!(with_flags(0x05), (false, false));
+        assert_eq!(with_flags(0x08), (true, false));
+        assert_eq!(with_flags(0x10), (false, true));
+        assert_eq!(with_flags(0x1D), (true, true));
+        assert_eq!(backup_flags_from_authenticator_data(&[]), (false, false));
+        assert_eq!(
+            backup_flags_from_authenticator_data(&[0xff; 32]),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn hydrate_credential_applies_flags_and_clamps_sign_count() {
+        let c = hydrate_credential(EXT_ID, &es256_key(), 5).unwrap();
+        assert_eq!(c.cred_id.as_slice(), &[0x10, 0x20, 0x30, 0x40]);
+        assert_eq!(c.counter, 5);
+        assert!(!c.backup_eligible && !c.backup_state);
+
+        let c = hydrate_credential_with_backup_flags(EXT_ID, &es256_key(), 1, true, false).unwrap();
+        assert!(c.backup_eligible && !c.backup_state);
+
+        let neg = hydrate_credential(EXT_ID, &es256_key(), -10).unwrap();
+        assert_eq!(neg.counter, 0);
+        let huge = hydrate_credential(EXT_ID, &es256_key(), i64::MAX).unwrap();
+        assert_eq!(huge.counter, u32::MAX);
+    }
+
+    #[test]
+    fn hydrate_rejects_bad_base64_cbor_and_cose_structure() {
+        let key = es256_key();
+        assert!(matches!(
+            hydrate_credential("!!!", &key, 0),
+            Err(AppError::Crypto(m)) if m.contains("external_id")
+        ));
+        assert!(matches!(
+            hydrate_credential(EXT_ID, "!!!", 0),
+            Err(AppError::Crypto(m)) if m.contains("public_key base64url")
+        ));
+        // valid base64 of 0xff (invalid CBOR break)
+        assert!(matches!(
+            hydrate_credential(EXT_ID, &URL_SAFE_NO_PAD.encode([0xff_u8]), 0),
+            Err(AppError::Crypto(m)) if m.contains("CBOR")
+        ));
+        // valid CBOR but not a COSE key (empty map)
+        assert!(matches!(
+            hydrate_credential(EXT_ID, &cose_map(&[]), 0),
+            Err(AppError::Crypto(m)) if m.contains("COSE_Key structure")
+        ));
+        assert!(hydrate_passkey("!!!", &key, 0).is_err());
+        assert!(hydrate_passkey_for_assertion(EXT_ID, "!!!", 0, &[]).is_err());
+    }
+
+    #[test]
+    fn external_id_and_public_key_decoders_accept_alternate_alphabets() {
+        let raw = [0xfb_u8, 0xff, 0xfe];
+        assert_eq!(encode_external_id(&raw), "+//+");
+        for enc in [
+            STANDARD.encode(raw),
+            STANDARD_NO_PAD.encode(raw),
+            URL_SAFE.encode(raw),
+            URL_SAFE_NO_PAD.encode(raw),
+        ] {
+            assert_eq!(decode_external_id(&enc).unwrap(), raw);
+            assert_eq!(decode_public_key_b64url(&enc).unwrap(), raw);
+        }
+        let padded = STANDARD.encode([0xfb_u8, 0xff]);
+        assert_eq!(decode_external_id(&padded).unwrap(), [0xfb, 0xff]);
+        assert!(decode_external_id("a").is_err());
+        assert!(decode_public_key_b64url("a").is_err());
+    }
+
+    #[test]
+    fn dehydrate_credential_matches_hydrated_values() {
+        let c = hydrate_credential(EXT_ID, &es256_key(), 12).unwrap();
+        let (ext, key, count) = dehydrate_credential(&c).unwrap();
+        assert_eq!(ext, EXT_ID);
+        assert_eq!(key, es256_key());
+        assert_eq!(count, 12);
+    }
+
+    #[test]
+    fn cose_alg_mapping_covers_supported_algorithms_and_rejects_others() {
+        let cases = [
+            (COSEAlgorithm::ES256, -7),
+            (COSEAlgorithm::ES384, -35),
+            (COSEAlgorithm::ES521, -36),
+            (COSEAlgorithm::RS256, -257),
+            (COSEAlgorithm::RS384, -258),
+            (COSEAlgorithm::RS512, -259),
+            (COSEAlgorithm::PS256, -37),
+            (COSEAlgorithm::PS384, -38),
+            (COSEAlgorithm::PS512, -39),
+            (COSEAlgorithm::EDDSA, -8),
+        ];
+        for (alg, n) in cases {
+            assert_eq!(cose_alg_to_i128(alg).unwrap(), n);
+        }
+        assert!(matches!(
+            cose_alg_to_i128(COSEAlgorithm::INSECURE_RS1),
+            Err(AppError::Crypto(m)) if m.contains("unsupported COSE algorithm")
+        ));
+    }
+
+    #[test]
+    fn cose_key_to_cbor_serializes_ec2_rsa_and_okp_keys() {
+        let ec2 = COSEKey {
+            type_: COSEAlgorithm::ES384,
+            key: COSEKeyType::EC_EC2(COSEEC2Key {
+                curve: ECDSACurve::SECP384R1,
+                x: [1_u8; 48].into(),
+                y: [2_u8; 48].into(),
+            }),
+        };
+        let CborValue::Map(m) = cose_key_to_cbor(&ec2).unwrap() else {
+            panic!("expected map");
+        };
+        assert_eq!(m[&CborValue::Integer(1)], CborValue::Integer(2));
+        assert_eq!(m[&CborValue::Integer(3)], CborValue::Integer(-35));
+        assert_eq!(m[&CborValue::Integer(-1)], CborValue::Integer(2));
+        assert_eq!(m[&CborValue::Integer(-2)], CborValue::Bytes(vec![1; 48]));
+        assert_eq!(m[&CborValue::Integer(-3)], CborValue::Bytes(vec![2; 48]));
+
+        let rsa = COSEKey {
+            type_: COSEAlgorithm::RS256,
+            key: COSEKeyType::RSA(COSERSAKey {
+                n: vec![9_u8; 256],
+                e: [0x01, 0x00, 0x01],
+            }),
+        };
+        let CborValue::Map(m) = cose_key_to_cbor(&rsa).unwrap() else {
+            panic!("expected map");
+        };
+        assert_eq!(m[&CborValue::Integer(1)], CborValue::Integer(3));
+        assert_eq!(m[&CborValue::Integer(3)], CborValue::Integer(-257));
+        assert_eq!(m[&CborValue::Integer(-1)], CborValue::Bytes(vec![9; 256]));
+        assert_eq!(m[&CborValue::Integer(-2)], CborValue::Bytes(vec![1, 0, 1]));
+
+        for (curve, crv) in [(EDDSACurve::ED25519, 6), (EDDSACurve::ED448, 7)] {
+            let okp = COSEKey {
+                type_: COSEAlgorithm::EDDSA,
+                key: COSEKeyType::EC_OKP(COSEOKPKey {
+                    curve,
+                    x: [5_u8; 32].into(),
+                }),
+            };
+            let CborValue::Map(m) = cose_key_to_cbor(&okp).unwrap() else {
+                panic!("expected map");
+            };
+            assert_eq!(m[&CborValue::Integer(1)], CborValue::Integer(1));
+            assert_eq!(m[&CborValue::Integer(3)], CborValue::Integer(-8));
+            assert_eq!(m[&CborValue::Integer(-1)], CborValue::Integer(crv));
+        }
+
+        let bad = COSEKey {
+            type_: COSEAlgorithm::INSECURE_RS1,
+            key: COSEKeyType::EC_OKP(COSEOKPKey {
+                curve: EDDSACurve::ED25519,
+                x: [0_u8; 32].into(),
+            }),
+        };
+        assert!(cose_key_to_cbor(&bad).is_err());
+    }
+
+    #[test]
+    fn dehydrate_passkey_round_trips_rails_columns() {
+        let p = hydrate_passkey(EXT_ID, &es256_key(), 4).unwrap();
+        assert_eq!(
+            dehydrate_passkey(&p).unwrap(),
+            (EXT_ID.to_owned(), es256_key(), 4)
+        );
+    }
+
+    #[test]
+    fn dummy_credential_ids_are_deterministic_and_index_dependent() {
+        assert_eq!(dummy_credential_ids("a@b.c", 0), Vec::<String>::new());
+        let ids = dummy_credential_ids("a@b.c", 3);
+        assert_eq!(ids, dummy_credential_ids("a@b.c", 3));
+        assert_eq!(ids[1], STANDARD.encode(Sha256::digest(b"a@b.c:1")));
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], dummy_credential_ids("x@b.c", 1)[0]);
+    }
+
+    #[test]
+    fn padded_allow_credentials_truncates_to_five_real_ids() {
+        let real: Vec<String> = (0..8).map(|i| format!("id{i}")).collect();
+        let out = padded_allow_credential_ids("a@b.c", &real);
+        assert_eq!(out, real[..5].to_vec());
+        let exactly: Vec<String> = real[..5].to_vec();
+        assert_eq!(padded_allow_credential_ids("a@b.c", &exactly), exactly);
     }
 }

@@ -105,7 +105,7 @@ async fn direct_upload_verifies_csrf_before_reading_file_bytes() {
         )
         .await;
     assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(resp.text(), "Invalid authenticity token\n");
+    assert!(resp.text().contains("The change you wanted was rejected"));
 
     // Wrong token.
     let resp = direct_upload(&mut c, "forged-token", "a.png", PNG_1X1, "5").await;
@@ -127,7 +127,7 @@ async fn direct_upload_verifies_csrf_before_reading_file_bytes() {
     let resp = direct_upload(&mut anon, &anon_csrf, "a.png", PNG_1X1, "5").await;
     assert_eq!(resp.status, StatusCode::FOUND);
     assert_eq!(resp.location(), Some("/session/new"));
-    assert!(blob_files(&h).is_empty());
+    assert_eq!(blob_files(&h), [] as [std::path::PathBuf; 0]);
 }
 
 #[tokio::test]
@@ -150,7 +150,7 @@ async fn direct_upload_happy_path_show_and_destroy() {
     assert_eq!(row.content_type, "image/png");
     assert_eq!(row.max_downloads, 3);
     assert_eq!(row.ttl_hours, 2);
-    assert_eq!(row.file_size, PNG_1X1.len() as i64);
+    assert_eq!(row.file_size, i64::try_from(PNG_1X1.len()).unwrap());
 
     let blob = active_storage::find_blob_for_shared_file(h.state.db.pool(), id)
         .await
@@ -311,7 +311,7 @@ async fn direct_upload_enforces_max_size_and_quota_grace() {
         resp.text()
             .contains("File size must be less than or equal to 64")
     );
-    assert!(blob_files(&h).is_empty());
+    assert_eq!(blob_files(&h), [] as [std::path::PathBuf; 0]);
 
     uploaded_id(&direct_upload(&mut c, &csrf, "a.txt", &[b'x'; 60], "5").await);
     // 60 + 50 = 110 <= 100 + 10 grace.
@@ -650,7 +650,7 @@ async fn downloads_show_file_preview_claims_and_expiry() {
         .get(&format!("/d/{}/preview", pdf.download_hash))
         .await;
     assert_eq!(resp.status, StatusCode::NOT_FOUND);
-    assert!(resp.body_bytes.is_empty());
+    assert_eq!(resp.body_bytes, [] as [u8; 0]);
     let page = fresh.get(&format!("/d/{}", pdf.download_hash)).await.text();
     assert!(page.contains("max-w-md") && !page.contains("/preview"));
 
@@ -788,7 +788,7 @@ async fn invalid_hash_access_bans_ip_after_threshold() {
 
     let resp = h.client("192.0.2.67").get("/d/missing/preview").await;
     assert_eq!(resp.status, StatusCode::NOT_FOUND);
-    assert!(resp.body_bytes.is_empty());
+    assert_eq!(resp.body_bytes, [] as [u8; 0]);
 }
 
 async fn next_sse_frame(body: &mut topcoat::router::BodyDataStream) -> String {

@@ -14,7 +14,7 @@ use topcoat::{
     },
     router::{
         Body, Layer, LayerFuture, Method, Next, Path, StatusCode, body_limit,
-        error::{RewriteError, rewrite},
+        error::{MethodNotAllowedError, RewriteError, rewrite},
         header::{CONTENT_TYPE, HeaderValue, LOCATION},
         request::{FromRequest, content_type, headers, method, uri},
         response::{IntoResponse, Response},
@@ -333,29 +333,52 @@ impl Layer for SessionCsrfLayer {
                     if err.is::<RewriteError>() {
                         return Err(err);
                     }
+                    // A known path with an unrouted method: Rails has no such route, so the
+                    // `*unmatched` catch-all answers (login redirect or plain 404).
+                    let err = if err.is::<MethodNotAllowedError>() {
+                        match crate::routes::fallback::route_not_found(&cx).await {
+                            Ok(resp) => {
+                                return Ok(finalize_cookies_and_return(
+                                    &cx,
+                                    &state.cookie_key,
+                                    secure,
+                                    resp,
+                                ));
+                            }
+                            Err(redirect) => redirect,
+                        }
+                    } else {
+                        err
+                    };
                     let err = match err.downcast::<FoundRedirect>() {
                         Ok(found) => {
-                            return finalize_cookies_and_return(
+                            return Ok(finalize_cookies_and_return(
                                 &cx,
                                 &state.cookie_key,
                                 secure,
                                 found.into_response(&cx)?,
-                            );
+                            ));
                         }
                         Err(failed) => failed.into_error(),
                     };
                     let err = match err.downcast::<SeeOtherRedirect>() {
                         Ok(see_other) => {
-                            return finalize_cookies_and_return(
+                            return Ok(finalize_cookies_and_return(
                                 &cx,
                                 &state.cookie_key,
                                 secure,
                                 see_other.into_response(&cx)?,
-                            );
+                            ));
                         }
                         Err(failed) => failed.into_error(),
                     };
-                    err.into_response(&cx)?
+                    let resp = err.into_response(&cx)?;
+                    if resp.status().is_server_error() {
+                        tracing::error!(status = %resp.status(), "request failed");
+                        internal_error_page()
+                    } else {
+                        resp
+                    }
                 }
             };
 
@@ -366,15 +389,26 @@ impl Layer for SessionCsrfLayer {
     }
 }
 
+/// Unhandled exceptions render production `public/500.html` (no internal details leak).
+fn internal_error_page() -> Response {
+    let mut resp = Response::new(Body::from(PUBLIC_500_HTML));
+    *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp
+}
+
 fn finalize_cookies_and_return(
     cx: &Cx,
     cookie_key: &Key,
     secure: bool,
     mut response: Response,
-) -> TopcoatResult<Response> {
+) -> Response {
     commit_ephemeral_if_dirty(cx, cookie_key, secure);
     write_cookies(cx, response.headers_mut());
-    Ok(response)
+    response
 }
 
 fn commit_ephemeral_if_dirty(cx: &Cx, cookie_key: &Key, secure: bool) {
@@ -424,13 +458,16 @@ pub fn is_secure_cookie(cx: &Cx) -> bool {
     state.config.force_ssl || request_meta(cx).effective_scheme == "https"
 }
 
-/// `ActionController::InvalidAuthenticityToken` -> 422 plain text.
+/// `ActionController::InvalidAuthenticityToken` -> production `public/422.html`.
+const PUBLIC_422_HTML: &str = include_str!("../../public/422.html");
+const PUBLIC_500_HTML: &str = include_str!("../../public/500.html");
+
 pub(crate) fn invalid_csrf_response() -> Response {
-    let mut resp = Response::new(Body::from("Invalid authenticity token\n"));
+    let mut resp = Response::new(Body::from(PUBLIC_422_HTML));
     *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     resp.headers_mut().insert(
         CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
+        HeaderValue::from_static("text/html; charset=utf-8"),
     );
     resp
 }
@@ -623,6 +660,12 @@ impl UrlForm {
         self.get_str(key).trim()
     }
 
+    /// `params.require(:name)`: true when any `name[...]` key was submitted.
+    pub fn has_group(&self, name: &str) -> bool {
+        let prefix = format!("{name}[");
+        self.fields.keys().any(|k| k.starts_with(&prefix))
+    }
+
     pub fn get_bool(&self, key: &str) -> bool {
         matches!(
             self.get_trimmed(key).to_ascii_lowercase().as_str(),
@@ -692,8 +735,7 @@ pub fn current_user(cx: &Cx) -> Option<UserRow> {
 
 pub fn current_flash(cx: &Cx) -> FlashData {
     try_context::<SessionStateCell>(cx)
-        .map(|cell| cell.lock().current_flash.clone())
-        .unwrap_or_default()
+        .map_or_else(Default::default, |cell| cell.lock().current_flash.clone())
 }
 
 pub fn set_flash_notice(cx: &Cx, message: impl Into<String>) {
@@ -985,5 +1027,232 @@ mod tests {
 
         let checked = UrlForm::from_bytes(b"user%5Bterms_accepted%5D=0&user%5Bterms_accepted%5D=1");
         assert!(checked.get_bool("user[terms_accepted]"));
+    }
+
+    #[test]
+    fn derive_cookie_key_is_deterministic_and_secret_dependent() {
+        let a = derive_cookie_key("secret-one");
+        let b = derive_cookie_key("secret-one");
+        let c = derive_cookie_key("secret-two");
+        assert_eq!(a.master(), b.master());
+        assert_ne!(a.master(), c.master());
+    }
+
+    #[test]
+    fn flash_data_is_empty_only_when_every_slot_is_unset() {
+        assert!(FlashData::default().is_empty());
+        for flash in [
+            FlashData {
+                notice: Some("n".into()),
+                ..FlashData::default()
+            },
+            FlashData {
+                alert: Some("a".into()),
+                ..FlashData::default()
+            },
+            FlashData {
+                temp_password: Some("p".into()),
+                ..FlashData::default()
+            },
+            FlashData {
+                invitation_url: Some("u".into()),
+                ..FlashData::default()
+            },
+        ] {
+            assert!(!flash.is_empty());
+        }
+    }
+
+    #[test]
+    fn ephemeral_session_serializes_compactly_and_round_trips() {
+        let fresh = EphemeralSession::new_fresh();
+        assert_ne!(fresh.csrf_token, "");
+        assert_ne!(fresh.csrf_token, EphemeralSession::default().csrf_token);
+        assert_ne!(
+            fresh.csrf_token,
+            EphemeralSession::new_with_csrf().csrf_token
+        );
+
+        let json = serde_json::to_value(&fresh).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 2, "only csrf_token and flash serialize: {obj:?}");
+
+        let mut full = fresh.clone();
+        full.flash.notice = Some("hello".into());
+        full.pending_user_id = Some(9);
+        full.preview_claims.insert("hash".into(), 123);
+        let back: EphemeralSession =
+            serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(back.flash.notice.as_deref(), Some("hello"));
+        assert_eq!(back.pending_user_id, Some(9));
+        assert_eq!(back.preview_claims.get("hash"), Some(&123));
+        assert_eq!(back.csrf_token, full.csrf_token);
+
+        // Missing optional fields default instead of failing to deserialize old cookies.
+        let minimal: EphemeralSession = serde_json::from_str(r#"{"csrf_token":"abc"}"#).unwrap();
+        assert!(minimal.flash.is_empty());
+        assert!(minimal.preview_claims.is_empty());
+    }
+
+    #[test]
+    fn content_type_helpers_ignore_parameters_and_case() {
+        assert!(is_urlencoded_content_type(Some(
+            "Application/X-WWW-Form-Urlencoded; charset=UTF-8"
+        )));
+        assert!(!is_urlencoded_content_type(Some("application/json")));
+        assert!(!is_urlencoded_content_type(Some("multipart/form-data")));
+        assert!(!is_urlencoded_content_type(None));
+
+        assert!(is_multipart(Some("multipart/form-data; boundary=----abc")));
+        assert!(is_multipart(Some(" MULTIPART/FORM-DATA ")));
+        assert!(!is_multipart(Some("application/x-www-form-urlencoded")));
+        assert!(!is_multipart(None));
+    }
+
+    #[test]
+    fn method_override_accepts_only_delete_patch_put_case_insensitively() {
+        assert_eq!(parse_method_override("delete"), Some(Method::DELETE));
+        assert_eq!(parse_method_override(" PATCH "), Some(Method::PATCH));
+        assert_eq!(parse_method_override("Put"), Some(Method::PUT));
+        assert_eq!(parse_method_override("get"), None);
+        assert_eq!(parse_method_override("post"), None);
+        assert_eq!(parse_method_override(""), None);
+    }
+
+    #[test]
+    fn form_body_extractors_pick_last_method_and_token() {
+        assert_eq!(
+            extract_form_method_override(b"a=1&_method=delete"),
+            Some(Method::DELETE)
+        );
+        assert_eq!(extract_form_method_override(b"a=1"), None);
+        assert_eq!(extract_form_method_override(b"_method=bogus"), None);
+        // Last `_method` wins, including an invalid last value clearing an earlier one.
+        assert_eq!(
+            extract_form_method_override(b"_method=delete&_method=put"),
+            Some(Method::PUT)
+        );
+        assert_eq!(
+            extract_form_method_override(b"_method=delete&_method=nope"),
+            None
+        );
+
+        assert_eq!(extract_form_csrf_and_method(b""), (None, None));
+        assert_eq!(
+            extract_form_csrf_and_method(b"authenticity_token=tok%2B1&_method=patch&x=y"),
+            (Some("tok+1".to_owned()), Some(Method::PATCH))
+        );
+        assert_eq!(
+            extract_form_csrf_and_method(b"authenticity_token=a&authenticity_token=b"),
+            (Some("b".to_owned()), None)
+        );
+        assert_eq!(extract_form_csrf_and_method(b"_method=get"), (None, None));
+    }
+
+    #[test]
+    fn redirect_helpers_set_status_and_strip_control_characters() {
+        let found = found_redirect("/a\r\nSet-Cookie: x=1");
+        assert_eq!(found.status(), StatusCode::FOUND);
+        assert_eq!(found.headers()[LOCATION], "/aSet-Cookie: x=1");
+
+        let other = see_other_redirect("/login");
+        assert_eq!(other.status(), StatusCode::SEE_OTHER);
+        assert_eq!(other.headers()[LOCATION], "/login");
+
+        assert_eq!(sanitize_header_location("/x\t\u{7f}y\n"), "/xy");
+
+        assert_eq!(FoundRedirect::new("/p\n").to_string(), "302 Found -> /p");
+        assert_eq!(
+            SeeOtherRedirect::new("/q").to_string(),
+            "303 See Other -> /q"
+        );
+        let err: Box<dyn std::error::Error> = Box::new(FoundRedirect::new("/z"));
+        assert_eq!(err.to_string(), "302 Found -> /z");
+        let err: Box<dyn std::error::Error> = Box::new(SeeOtherRedirect::new("/z"));
+        assert_eq!(err.to_string(), "303 See Other -> /z");
+    }
+
+    #[test]
+    fn url_form_accessors_trim_default_and_decode() {
+        let form = UrlForm::from_bytes(b"email=+a%40b.c+&empty=&flag=YES&off=no&plus=a%2Bb");
+        assert_eq!(form.get("email"), Some(" a@b.c "));
+        assert_eq!(form.get_trimmed("email"), "a@b.c");
+        assert_eq!(form.get("missing"), None);
+        assert_eq!(form.get_str("missing"), "");
+        assert_eq!(form.get_str("empty"), "");
+        assert_eq!(form.get("plus"), Some("a+b"));
+        assert!(form.get_bool("flag"));
+        assert!(!form.get_bool("off"));
+        assert!(!form.get_bool("empty"));
+        assert!(!form.get_bool("missing"));
+
+        for truthy in ["1", "true", "TRUE", "on", " yes "] {
+            let f = UrlForm::from_bytes(format!("k={}", truthy.replace(' ', "%20")).as_bytes());
+            assert!(f.get_bool("k"), "{truthy}");
+        }
+        for falsy in ["0", "false", "off", "no", "2", "y"] {
+            let f = UrlForm::from_bytes(format!("k={falsy}").as_bytes());
+            assert!(!f.get_bool("k"), "{falsy}");
+        }
+
+        assert!(UrlForm::from_bytes(b"").get("a").is_none());
+    }
+
+    #[test]
+    fn url_form_has_group_requires_bracketed_prefix() {
+        let form = UrlForm::from_bytes(b"user%5Bemail%5D=a&other=1&usersx=2&user=3");
+        assert!(form.has_group("user"));
+        assert!(!form.has_group("other"));
+        assert!(!form.has_group("users"));
+        assert!(!form.has_group("missing"));
+        assert!(!UrlForm::default().has_group("user"));
+    }
+
+    #[test]
+    fn safe_return_to_handles_ports_schemes_and_malformed_input() {
+        let host = "mega.akitando.io";
+        assert_eq!(validate_safe_return_to("", host), None);
+        assert_eq!(validate_safe_return_to("   ", host), None);
+        assert_eq!(validate_safe_return_to("/a\nb", host), None);
+        assert_eq!(validate_safe_return_to("/a\u{0}b", host), None);
+        assert_eq!(
+            validate_safe_return_to("  /ok?x=1  ", host),
+            Some("/ok?x=1".to_owned())
+        );
+        assert_eq!(
+            validate_safe_return_to("ftp://mega.akitando.io/x", host),
+            None
+        );
+        assert_eq!(validate_safe_return_to("not a url", host), None);
+        assert_eq!(validate_safe_return_to("mailto:a@b.c", host), None);
+
+        // Host comparison is case-insensitive; empty path normalizes to `/`.
+        assert_eq!(
+            validate_safe_return_to("https://MEGA.akitando.io", host),
+            Some("/".to_owned())
+        );
+        // Explicit port must match the request host's port.
+        assert_eq!(
+            validate_safe_return_to("http://localhost:3000/x", "localhost:3000"),
+            Some("/x".to_owned())
+        );
+        assert_eq!(
+            validate_safe_return_to("http://localhost:3001/x", "localhost:3000"),
+            None
+        );
+        assert_eq!(
+            validate_safe_return_to("http://localhost:3000/x", "localhost"),
+            None
+        );
+        // Subdomain / suffix tricks rejected.
+        assert_eq!(
+            validate_safe_return_to("https://mega.akitando.io.evil.com/x", host),
+            None
+        );
+        // Invalid request host header yields no match.
+        assert_eq!(
+            validate_safe_return_to("https://mega.akitando.io/x", ""),
+            None
+        );
     }
 }

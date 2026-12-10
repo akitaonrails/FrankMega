@@ -67,7 +67,7 @@ pub fn validate_password(
     Ok(())
 }
 
-/// Validates and hashes a password with BCrypt cost 12 formatted as `$2a$12$...`
+/// Validates and hashes a password with `BCrypt` cost 12 formatted as `$2a$12$...`
 /// for 100% two-way compatibility with Ruby's `bcrypt` gem (`has_secure_password`).
 pub fn hash_password(password: &str) -> AppResult<String> {
     validate_password(password, None).map_err(|e| AppError::Validation(e.to_string()))?;
@@ -87,9 +87,9 @@ pub fn hash_password_with_cost(password: &str, cost: u32) -> AppResult<String> {
     Ok(parts.format_for_version(Version::TwoA))
 }
 
-/// Verifies `candidate` against an existing BCrypt `password_digest` (`$2a$`, `$2b$`, `$2y$`).
+/// Verifies `candidate` against an existing `BCrypt` `password_digest` (`$2a$`, `$2b$`, `$2y$`).
 /// Rejects empty or `>72`-byte passwords after running `dummy_verify_password` so invalid-length
-/// submissions take constant cost-12 BCrypt time regardless of whether the account exists.
+/// submissions take constant cost-12 `BCrypt` time regardless of whether the account exists.
 pub fn verify_password(candidate: &str, password_digest: &str) -> bool {
     if candidate.is_empty() || candidate.len() > MAX_PASSWORD_BYTES {
         dummy_verify_password(candidate);
@@ -98,7 +98,7 @@ pub fn verify_password(candidate: &str, password_digest: &str) -> bool {
     bcrypt::verify(candidate.as_bytes(), password_digest).unwrap_or(false)
 }
 
-/// Performs a full cost-12 BCrypt verification against a dummy hash when no user
+/// Performs a full cost-12 `BCrypt` verification against a dummy hash when no user
 /// exists for the submitted email address, matching `User.authenticate_by` timing protection.
 /// Slices raw UTF-8 bytes (`&[u8]`) rather than `&str` so multi-byte characters straddling
 /// byte index 72 never panic.
@@ -108,7 +108,7 @@ pub fn dummy_verify_password(candidate: &str) {
     let _ = bcrypt::verify(clamped, &DUMMY_BCRYPT_DIGEST);
 }
 
-/// Extracts the 29-character BCrypt salt prefix (`$2a$12$......................`),
+/// Extracts the 29-character `BCrypt` salt prefix (`$2a$12$......................`),
 /// matching `BCrypt::Password.new(password_digest).salt` (`user.password_salt`).
 pub fn password_salt(password_digest: &str) -> AppResult<&str> {
     if password_digest.len() < 29
@@ -220,5 +220,76 @@ mod tests {
             dummy_verify_password(candidate);
             assert!(!verify_password(candidate, &digest));
         }
+    }
+
+    #[test]
+    fn validation_errors_display_rails_style_messages() {
+        assert_eq!(
+            PasswordValidationError::Blank.to_string(),
+            "Password can't be blank"
+        );
+        assert_eq!(
+            PasswordValidationError::TooShort { min_chars: 12 }.to_string(),
+            "Password is too short (minimum is 12 characters)"
+        );
+        assert_eq!(
+            PasswordValidationError::TooLong { max_bytes: 72 }.to_string(),
+            "Password is too long (maximum is 72 bytes)"
+        );
+        assert_eq!(
+            PasswordValidationError::ConfirmationMismatch.to_string(),
+            "Password confirmation doesn't match Password"
+        );
+    }
+
+    #[test]
+    fn hash_password_rejects_invalid_and_oversized_input() {
+        assert!(matches!(
+            hash_password("short"),
+            Err(AppError::Validation(m)) if m.contains("too short")
+        ));
+        assert!(matches!(
+            hash_password_with_cost(&"a".repeat(73), 4),
+            Err(AppError::Validation(m)) if m.contains("too long")
+        ));
+        // bcrypt rejects costs outside 4..=31
+        assert!(matches!(
+            hash_password_with_cost("valid-password-123", 3),
+            Err(AppError::Crypto(m)) if m.contains("bcrypt hashing failed")
+        ));
+    }
+
+    #[test]
+    fn verify_password_rejects_malformed_digest() {
+        assert!(!verify_password(
+            "valid-password-123",
+            "not-a-bcrypt-digest"
+        ));
+        assert!(!verify_password("valid-password-123", ""));
+    }
+
+    #[test]
+    fn salt_extraction_rejects_malformed_digests() {
+        assert!(matches!(
+            password_salt("$2a$12$short"),
+            Err(AppError::Crypto(_))
+        ));
+        assert!(matches!(
+            password_salt("xx$12$KIX9H6x.1z2Q5w8e3R4tCJOTyBNyZO"),
+            Err(AppError::Crypto(_))
+        ));
+        // 29th byte index falls inside a multi-byte character
+        let mid_char = format!("$2a$12$KIX9H6x.1z2Q5w8e3R4tC{}", "é".repeat(5));
+        assert!(!mid_char.is_char_boundary(29));
+        assert!(matches!(password_salt(&mid_char), Err(AppError::Crypto(_))));
+        // boundary at 29 but not at 19
+        let mid_tail = format!("$2a$12$KIX9H6x.1zQ{}{}", "é", "a".repeat(20));
+        assert!(mid_tail.is_char_boundary(29));
+        assert!(!mid_tail.is_char_boundary(19));
+        assert!(matches!(
+            password_salt_tail_10(&mid_tail),
+            Err(AppError::Crypto(m)) if m.contains("character boundary")
+        ));
+        assert!(password_salt_tail_10("").is_err());
     }
 }

@@ -53,6 +53,11 @@ pub fn load_asset_config() -> AssetConfig {
         }
     }
 
+    // Without a bundle the URLs below are not served; only acceptable in tests.
+    tracing::error!(
+        "no asset bundle found next to the executable; run `topcoat asset bundle` \
+         (CSS and JavaScript will not load)"
+    );
     let fallback_manifest = Manifest {
         version: MANIFEST_VERSION,
         assets: vec![

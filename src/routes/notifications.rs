@@ -78,7 +78,7 @@ async fn render_download(cx: &Cx, event: &DownloadEvent) -> Option<Event> {
 }
 
 async fn render_to_string(cx: &Cx, v: impl View) -> Option<String> {
-    v.single().await.ok().map(|r| r.render(cx).to_string())
+    v.single().await.ok().map(|r| r.render(cx).clone())
 }
 
 async fn session_still_valid(cx: &Cx, session_id: i64) -> bool {

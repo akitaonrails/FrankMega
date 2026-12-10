@@ -22,7 +22,8 @@ pub async fn sniff_file(path: &Path, filename: Option<&str>) -> AppResult<String
 
     let tail = if is_zip_magic(&head) && total_len > SNIFF_HEAD_BYTES as u64 {
         let tail_len = total_len.min(SNIFF_TAIL_BYTES as u64);
-        file.seek(SeekFrom::End(-(tail_len as i64))).await?;
+        let tail_offset = i64::try_from(tail_len).unwrap_or(i64::MAX);
+        file.seek(SeekFrom::End(-tail_offset)).await?;
         let mut buf = vec![0_u8; usize::try_from(tail_len).unwrap_or(SNIFF_TAIL_BYTES)];
         file.read_exact(&mut buf).await?;
         Some(buf)
@@ -583,7 +584,7 @@ mod tests {
         let cd_name = b"word/document.xml";
         content.extend_from_slice(b"PK\x01\x02");
         content.extend_from_slice(&[0_u8; 24]); // version..uncompressed_size
-        content.extend_from_slice(&(cd_name.len() as u16).to_le_bytes()); // offset 28..30
+        content.extend_from_slice(&u16::try_from(cd_name.len()).unwrap().to_le_bytes()); // offset 28..30
         content.extend_from_slice(&0_u16.to_le_bytes()); // extra len
         content.extend_from_slice(&0_u16.to_le_bytes()); // comment len
         content.extend_from_slice(&[0_u8; 12]); // disk..offset (total 46 bytes)
@@ -594,6 +595,417 @@ mod tests {
         assert_eq!(
             mime,
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+    }
+
+    const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    const PPTX: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+
+    fn central_dir_entry(name: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PK\x01\x02");
+        buf.extend_from_slice(&[0_u8; 24]);
+        buf.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+        buf.extend_from_slice(&[0_u8; 4]); // extra len + comment len
+        buf.extend_from_slice(&[0_u8; 12]);
+        buf.extend_from_slice(name.as_bytes());
+        buf
+    }
+
+    #[test]
+    fn zip_prefix_entries_and_priority_between_containers() {
+        assert_eq!(
+            sniff_bytes(&fake_zip_with_entry("word/styles.xml", b"x"), None),
+            DOCX
+        );
+        assert_eq!(
+            sniff_bytes(&fake_zip_with_entry("xl/sharedStrings.xml", b"x"), None),
+            XLSX
+        );
+        assert_eq!(
+            sniff_bytes(&fake_zip_with_entry("ppt/slides/slide1.xml", b"x"), None),
+            PPTX
+        );
+        assert_eq!(
+            sniff_bytes(&fake_zip_with_entry("classes.dex", b"dex\n"), None),
+            "application/vnd.android.package-archive"
+        );
+
+        // Word wins over xl and ppt when several are present.
+        let mut multi = fake_zip_with_entry("xl/workbook.xml", b"x");
+        multi.extend(fake_zip_with_entry("word/document.xml", b"x"));
+        assert_eq!(sniff_bytes(&multi, None), DOCX);
+        // xl wins over ppt, ppt wins over apk.
+        let mut multi = fake_zip_with_entry("AndroidManifest.xml", b"x");
+        multi.extend(fake_zip_with_entry("ppt/presentation.xml", b"x"));
+        assert_eq!(sniff_bytes(&multi, None), PPTX);
+        let mut multi = fake_zip_with_entry("ppt/presentation.xml", b"x");
+        multi.extend(fake_zip_with_entry("xl/workbook.xml", b"x"));
+        assert_eq!(sniff_bytes(&multi, None), XLSX);
+    }
+
+    #[test]
+    fn zip_empty_archive_and_alternate_magics_are_plain_zip() {
+        for magic in [b"PK\x05\x06", b"PK\x07\x08", b"PK\x03\x04"] {
+            let mut buf = magic.to_vec();
+            buf.extend_from_slice(&[0_u8; 18]);
+            assert_eq!(sniff_bytes(&buf, Some("x.docx")), "application/zip");
+        }
+    }
+
+    #[test]
+    fn zip_central_directory_in_head_is_inspected() {
+        let mut buf = fake_zip_with_entry("media/a.bin", b"abc");
+        buf.extend(central_dir_entry("xl/workbook.xml"));
+        assert_eq!(sniff_bytes(&buf, None), XLSX);
+
+        // Several central directory records in sequence.
+        let mut buf = fake_zip_with_entry("media/a.bin", b"abc");
+        buf.extend(central_dir_entry("docProps/app.xml"));
+        buf.extend(central_dir_entry("ppt/presentation.xml"));
+        assert_eq!(sniff_bytes(&buf, None), PPTX);
+    }
+
+    #[test]
+    fn zip_data_descriptor_entries_are_scanned_forward() {
+        // First entry has bit 3 set and no sizes, so the scanner must walk bytes to the next header.
+        let mut first = fake_zip_with_entry("media/a.bin", b"payload-bytes");
+        first[6] = 0x08;
+        first[18..22].copy_from_slice(&0_u32.to_le_bytes());
+        let mut buf = first;
+        buf.extend(fake_zip_with_entry("ppt/presentation.xml", b"x"));
+        assert_eq!(sniff_bytes(&buf, None), PPTX);
+    }
+
+    #[test]
+    fn zip_ignores_oversized_and_non_utf8_entry_names() {
+        let long_name = format!("word/{}", "a".repeat(600));
+        assert_eq!(
+            sniff_bytes(&fake_zip_with_entry(&long_name, b"x"), None),
+            "application/zip"
+        );
+
+        let mut bad = fake_zip_with_entry("word/document.xml", b"x");
+        bad[30] = 0xFF;
+        assert_eq!(sniff_bytes(&bad, None), "application/zip");
+
+        let mut zero = fake_zip_with_entry("word/document.xml", b"x");
+        zero[26..28].copy_from_slice(&0_u16.to_le_bytes());
+        assert_eq!(sniff_bytes(&zero, None), "application/zip");
+
+        // Truncated name (header claims more bytes than present).
+        let mut trunc = fake_zip_with_entry("word/document.xml", b"");
+        trunc.truncate(40);
+        assert_eq!(sniff_bytes(&trunc, None), "application/zip");
+    }
+
+    #[test]
+    fn zip_mimetype_entries_identify_epub_and_opendocument() {
+        assert_eq!(
+            sniff_bytes(
+                &fake_zip_with_entry("mimetype", b"application/epub+zip"),
+                None
+            ),
+            "application/epub+zip"
+        );
+        assert_eq!(
+            sniff_bytes(
+                &fake_zip_with_entry("mimetype", b"application/vnd.oasis.opendocument.text"),
+                None
+            ),
+            "application/vnd.oasis.opendocument.text"
+        );
+        assert_eq!(
+            sniff_bytes(
+                &fake_zip_with_entry("mimetype", b"application/something-else"),
+                None
+            ),
+            "application/zip"
+        );
+        // Declared payload extends past the sample: cannot be verified, so plain zip.
+        let mut short = fake_zip_with_entry("mimetype", b"application/epub+zip");
+        short.truncate(45);
+        assert_eq!(sniff_bytes(&short, None), "application/zip");
+        // A compressed (non-stored) mimetype entry is not trusted.
+        let mut deflated = fake_zip_with_entry("mimetype", b"application/epub+zip");
+        deflated[8] = 8;
+        assert_eq!(sniff_bytes(&deflated, None), "application/zip");
+    }
+
+    #[test]
+    fn markup_detection_covers_all_html_tags_case_insensitively() {
+        for tag in [
+            "<!DOCTYPE html>",
+            "<HTML>",
+            "<head>",
+            "<Title>",
+            "<BODY>",
+            "<script>",
+            "<iframe src=x>",
+        ] {
+            assert_eq!(
+                sniff_bytes(tag.as_bytes(), Some("a.txt")),
+                "text/html",
+                "{tag}"
+            );
+            let commented = format!("<!-- c -->{tag}");
+            assert_eq!(
+                sniff_bytes(commented.as_bytes(), Some("a.txt")),
+                "text/html",
+                "{commented}"
+            );
+        }
+        assert_eq!(sniff_bytes(b"<svg></svg>", Some("a.txt")), "image/svg+xml");
+        assert_eq!(sniff_bytes(b"<SVG/>", None), "image/svg+xml");
+    }
+
+    #[test]
+    fn markup_detection_handles_bom_whitespace_and_shebang_position() {
+        assert_eq!(
+            sniff_bytes(b"\xEF\xBB\xBF<html></html>", Some("a.txt")),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_bytes(b"\xEF\xBB\xBF#!/bin/sh\n", Some("a.txt")),
+            "application/x-sh"
+        );
+        assert_eq!(
+            sniff_bytes(b"\n\t <?xml version=\"1.0\"?><a/>", Some("a.txt")),
+            "application/xml"
+        );
+        // Whitespace before `#!` means it is not a shebang.
+        assert_eq!(sniff_bytes(b"\n#!/bin/sh\n", Some("a.txt")), "text/plain");
+        // A leading HTML comment is conservatively treated as HTML (via `infer`) even without tags.
+        assert_eq!(
+            sniff_bytes(b"<!-- just a note -->\nhello", Some("a.txt")),
+            "text/html"
+        );
+    }
+
+    #[test]
+    fn special_binary_magics_are_recognized() {
+        assert_eq!(
+            sniff_bytes(&[0xED, 0xAB, 0xEE, 0xDB, 0x03, 0x00], Some("p.rpm")),
+            "application/x-rpm"
+        );
+
+        let ole = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0, 0, 0];
+        assert_eq!(
+            sniff_bytes(&ole, Some("setup.MSI")),
+            "application/x-ms-installer"
+        );
+        assert_eq!(sniff_bytes(&ole, Some("a.doc")), "application/msword");
+        assert_eq!(sniff_bytes(&ole, Some("a.xls")), "application/vnd.ms-excel");
+        assert_eq!(
+            sniff_bytes(&ole, Some("a.ppt")),
+            "application/vnd.ms-powerpoint"
+        );
+        let other = sniff_bytes(&ole, Some("a.dat"));
+        assert!(!matches!(
+            other.as_str(),
+            "application/msword"
+                | "application/vnd.ms-excel"
+                | "application/vnd.ms-powerpoint"
+                | "application/x-ms-installer"
+        ));
+
+        let mut iso = vec![0_u8; 0x8006];
+        iso[0x8001..0x8006].copy_from_slice(b"CD001");
+        assert_eq!(sniff_bytes(&iso, None), "application/x-iso9660-image");
+    }
+
+    #[test]
+    fn zlib_streams_require_valid_header_and_binary_body() {
+        for second in [0x01_u8, 0x5E, 0x9C, 0xDA] {
+            let sample = [0x78, second, 0x00, 0x01, 0x02, 0xFF];
+            assert_eq!(
+                sniff_bytes(&sample, None),
+                "application/zlib",
+                "{second:#x}"
+            );
+        }
+        // 0x78 0x02 fails the (cmf*256+flg) % 31 check.
+        assert_ne!(
+            sniff_bytes(&[0x78, 0x02, 0x00, 0x01], None),
+            "application/zlib"
+        );
+        // Text body after a zlib-looking header is not zlib.
+        assert_ne!(
+            sniff_bytes(b"\x78\x9chello world", None),
+            "application/zlib"
+        );
+        // Header with an empty body is binary.
+        assert_eq!(sniff_bytes(&[0x78, 0x9C], None), "application/zlib");
+    }
+
+    #[test]
+    fn infer_mime_canonicalization_aliases() {
+        assert_eq!(canonicalize_infer_mime("audio/opus", None), "audio/ogg");
+        assert_eq!(
+            canonicalize_infer_mime("application/vnd.rar", None),
+            "application/x-rar-compressed"
+        );
+        assert_eq!(
+            canonicalize_infer_mime("application/vnd.microsoft.portable-executable", None),
+            "application/x-dosexec"
+        );
+        assert_eq!(
+            canonicalize_infer_mime("application/vnd.debian.binary-package", None),
+            "application/x-debian-package"
+        );
+        assert_eq!(
+            canonicalize_infer_mime("application/x-cfb", Some("a.msi")),
+            "application/x-ms-installer"
+        );
+        assert_eq!(
+            canonicalize_infer_mime("application/x-ole-storage", Some("a.MSI")),
+            "application/x-ms-installer"
+        );
+        assert_eq!(
+            canonicalize_infer_mime("application/x-cfb", Some("a.bin")),
+            "application/x-cfb"
+        );
+        assert_eq!(canonicalize_infer_mime("image/png", None), "image/png");
+    }
+
+    #[test]
+    fn text_extension_fallbacks() {
+        let cases = [
+            ("a.json", "application/json"),
+            ("a.csv", "text/csv"),
+            ("a.html", "text/html"),
+            ("a.HTM", "text/html"),
+            ("a.svg", "image/svg+xml"),
+            ("a.xml", "application/xml"),
+            ("a.css", "text/css"),
+            ("a.js", "application/javascript"),
+            ("a.mjs", "application/javascript"),
+            ("a.sh", "application/x-sh"),
+            ("a.unknown", "text/plain"),
+            ("noext", "text/plain"),
+        ];
+        for (name, mime) in cases {
+            assert_eq!(sniff_bytes(b"plain words here", Some(name)), mime, "{name}");
+        }
+        assert_eq!(sniff_bytes(b"plain words here", None), "text/plain");
+    }
+
+    #[test]
+    fn binary_extension_fallbacks() {
+        let blob = [0x00_u8, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        assert_eq!(
+            sniff_bytes(&blob, Some("a.dmg")),
+            "application/x-apple-diskimage"
+        );
+        assert_eq!(
+            sniff_bytes(&blob, Some("a.ISO")),
+            "application/x-iso9660-image"
+        );
+        assert_eq!(
+            sniff_bytes(&blob, Some("a.msi")),
+            "application/x-ms-installer"
+        );
+        assert_eq!(
+            sniff_bytes(&blob, Some("a.json")),
+            "application/octet-stream"
+        );
+        assert_eq!(sniff_bytes(&blob, None), "application/octet-stream");
+    }
+
+    #[test]
+    fn empty_sample_falls_back_by_extension_as_text() {
+        assert_eq!(sniff_bytes(b"", None), "text/plain");
+        assert_eq!(sniff_bytes(b"", Some("data.csv")), "text/csv");
+    }
+
+    #[test]
+    fn utf8_text_heuristic_edge_cases() {
+        assert!(looks_like_utf8_text(b"tabs\tand\r\nnewlines\x0C"));
+        assert!(looks_like_utf8_text("caf\u{e9} \u{1F680}".as_bytes()));
+        assert!(!looks_like_utf8_text(b"has\x00nul"));
+        assert!(!looks_like_utf8_text(b"bell\x07char"));
+        assert!(!looks_like_utf8_text(b"ab\xffcd"));
+
+        // Incomplete multibyte sequence right at the 4096-byte boundary is tolerated.
+        let mut boundary = vec![b'a'; 4095];
+        boundary.push(0xC3);
+        boundary.extend_from_slice(&[0xA9; 10]);
+        assert!(looks_like_utf8_text(&boundary));
+
+        // Invalid byte far from the end is rejected.
+        let mut bad = vec![b'a'; 100];
+        bad.push(0xFF);
+        bad.extend_from_slice(&[b'a'; 100]);
+        assert!(!looks_like_utf8_text(&bad));
+
+        assert!(looks_binary(b""));
+        assert!(looks_binary(b"\x00"));
+        assert!(!looks_binary(b"text"));
+    }
+
+    #[test]
+    fn helper_predicates() {
+        assert!(has_extension(Some("a.MSI"), "msi"));
+        assert!(!has_extension(Some("msi"), "msi"));
+        assert!(!has_extension(None, "msi"));
+        assert_eq!(trim_leading_ascii_ws(b" \t\r\n x "), b"x ");
+        assert_eq!(trim_leading_ascii_ws(b"   "), b"");
+        assert!(starts_with_ignore_ascii_case(b"<HTML>", b"<html"));
+        assert!(!starts_with_ignore_ascii_case(b"<h", b"<html"));
+        assert!(contains_subslice_ignore_ascii_case(
+            b"xx<SCRIPT",
+            b"<script"
+        ));
+        assert!(!contains_subslice_ignore_ascii_case(b"xx", b"<script"));
+        assert!(!contains_subslice_ignore_ascii_case(b"xx", b""));
+    }
+
+    #[tokio::test]
+    async fn sniff_file_reads_small_files_and_reports_missing_ones() {
+        let dir = TempDir::new().unwrap();
+
+        let pdf = dir.path().join("a.bin");
+        tokio::fs::write(&pdf, b"%PDF-1.4 test").await.unwrap();
+        assert_eq!(
+            sniff_file(&pdf, Some("a.bin")).await.unwrap(),
+            "application/pdf"
+        );
+
+        let empty = dir.path().join("empty.csv");
+        tokio::fs::write(&empty, b"").await.unwrap();
+        assert_eq!(
+            sniff_file(&empty, Some("empty.csv")).await.unwrap(),
+            "text/csv"
+        );
+
+        let missing = dir.path().join("missing");
+        assert!(sniff_file(&missing, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sniff_file_large_non_zip_only_uses_head() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("big.txt");
+        let mut content = vec![b'a'; 200 * 1024];
+        content.extend_from_slice(b"PK\x01\x02");
+        tokio::fs::write(&path, &content).await.unwrap();
+        assert_eq!(
+            sniff_file(&path, Some("big.txt")).await.unwrap(),
+            "text/plain"
+        );
+    }
+
+    #[tokio::test]
+    async fn sniff_file_large_plain_zip_without_office_entries_stays_zip() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("big.zip");
+        let mut content = fake_zip_with_entry("media/blob.bin", &vec![0x42_u8; 70 * 1024]);
+        content.extend(central_dir_entry("media/blob.bin"));
+        tokio::fs::write(&path, &content).await.unwrap();
+        assert_eq!(
+            sniff_file(&path, Some("big.zip")).await.unwrap(),
+            "application/zip"
         );
     }
 }

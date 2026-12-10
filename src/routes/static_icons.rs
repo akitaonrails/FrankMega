@@ -44,3 +44,14 @@ pub async fn icon_svg(cx: &Cx) -> TopcoatResult<impl IntoResponse> {
         ICON_SVG_BYTES,
     ))
 }
+
+const ROBOTS_TXT: &str = include_str!("../../public/robots.txt");
+
+#[route(GET "/robots.txt")]
+pub async fn robots_txt(cx: &Cx) -> TopcoatResult<impl IntoResponse> {
+    let _ = cx;
+    Ok((
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        ROBOTS_TXT,
+    ))
+}

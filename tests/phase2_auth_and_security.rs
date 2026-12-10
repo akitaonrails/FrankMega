@@ -53,7 +53,7 @@ async fn health_up_bypasses_host_browser_ban_and_ssl_checks() {
         .send(Method::HEAD, "/up", None, &[], Body::empty())
         .await;
     assert_eq!(head_up.status, StatusCode::OK);
-    assert!(head_up.body_bytes.is_empty());
+    assert_eq!(head_up.body_bytes, [] as [u8; 0]);
 }
 
 #[tokio::test]
@@ -130,7 +130,7 @@ async fn security_headers_strict_csp_nonce_no_unsafe_eval_and_static_icons() {
             StatusCode::OK,
             "bundled asset {asset_url} should serve 200 OK"
         );
-        assert!(!asset_resp.body_bytes.is_empty());
+        assert_ne!(asset_resp.body_bytes, [] as [u8; 0]);
     }
 }
 
@@ -748,7 +748,8 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
         .ar_encryptor
         .decrypt(refreshed.otp_secret.as_deref().unwrap())
         .unwrap();
-    let valid_code = generate_totp_code_at(&secret, Timestamp::now().as_second() as u64).unwrap();
+    let valid_code =
+        generate_totp_code_at(&secret, Timestamp::now().as_second().unsigned_abs()).unwrap();
 
     let enable_otp = client
         .post_form(
@@ -878,7 +879,8 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
         )
         .await;
     let c_tok2 = authed.fetch_csrf_from("/two_factor_session/new").await;
-    let fresh_code = generate_totp_code_at(&secret, Timestamp::now().as_second() as u64).unwrap();
+    let fresh_code =
+        generate_totp_code_at(&secret, Timestamp::now().as_second().unsigned_abs()).unwrap();
     let _ = authed
         .post_form(
             "/two_factor_session",
@@ -892,7 +894,8 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
         .execute(harness.state.db.pool())
         .await
         .unwrap();
-    let disable_code = generate_totp_code_at(&secret, Timestamp::now().as_second() as u64).unwrap();
+    let disable_code =
+        generate_totp_code_at(&secret, Timestamp::now().as_second().unsigned_abs()).unwrap();
     let prof_csrf = authed.fetch_csrf_from("/profile").await;
     let disable = authed
         .post_form(
@@ -1202,7 +1205,10 @@ async fn password_reset_sends_memory_email_revokes_all_sessions_and_blocks_token
         .await;
     assert_eq!(unknown.status, StatusCode::FOUND);
     assert_eq!(unknown.location(), Some("/session/new"));
-    assert!(harness.state.mailer.sent_mails().is_empty());
+    assert_eq!(
+        harness.state.mailer.sent_mails(),
+        [] as [topcoat::mail::Mail; 0]
+    );
 
     // Known email -> sends reset email via Topcoat `MemoryTransport`
     let csrf = client.fetch_csrf_from("/passwords/new").await;
@@ -1886,7 +1892,7 @@ impl SoftAuthenticator {
                 (Value::Text("fmt".into()), Value::Text("none".into())),
                 (
                     Value::Text("attStmt".into()),
-                    Value::Map(Default::default()),
+                    Value::Map(std::collections::BTreeMap::default()),
                 ),
                 (Value::Text("authData".into()), Value::Bytes(auth_data)),
             ]
@@ -2044,8 +2050,8 @@ async fn webauthn_software_authenticator_registers_and_logs_in_end_to_end() {
     let csrf = banned_browser.fetch_csrf_from("/session/new").await;
     let options = passkey_login_options(&mut banned_browser).await;
     let banned = json!({ "credential": authenticator.assert(&options, 2) });
-    let refused = banned_browser
+    let rejected = banned_browser
         .post_json("/webauthn/session", &csrf, &banned)
         .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(rejected.status, StatusCode::FORBIDDEN);
 }

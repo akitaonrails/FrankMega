@@ -59,7 +59,7 @@ fn chunk_error_message(cx: &Cx, err: &ChunkError, max_upload: u64) -> String {
     }
 }
 
-fn errors_json(messages: Vec<String>) -> Response {
+fn errors_json(messages: &[String]) -> Response {
     json_response(
         StatusCode::UNPROCESSABLE_ENTITY,
         &json!({ "errors": messages }),
@@ -68,7 +68,7 @@ fn errors_json(messages: Vec<String>) -> Response {
 
 fn chunk_error_response(cx: &Cx, err: &ChunkError) -> Response {
     let max = context::<AppState>(cx).config.max_upload_size_bytes;
-    errors_json(vec![chunk_error_message(cx, err, max)])
+    errors_json(&[chunk_error_message(cx, err, max)])
 }
 
 /// `ActionController::ParameterMissing` for a JSON request.
@@ -286,7 +286,7 @@ pub async fn chunked_complete(cx: &Cx) -> TopcoatResult<Response> {
             ))
         }
         Err(AppError::SharedFileInvalid(violations)) => {
-            Ok(errors_json(shared_file_error_messages(cx, &violations)))
+            Ok(errors_json(&shared_file_error_messages(cx, &violations)))
         }
         Err(e) => Err(internal_error(e)),
     }

@@ -45,7 +45,7 @@ impl std::fmt::Debug for MailerService {
             .field("is_memory", &self.memory_transport.is_some())
             .field("default_locale", &self.default_locale)
             .field("raise_delivery_errors", &self.raise_delivery_errors)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -125,8 +125,7 @@ impl MailerService {
     pub fn sent_mails(&self) -> Vec<Mail> {
         self.memory_transport
             .as_ref()
-            .map(MemoryTransport::sent)
-            .unwrap_or_default()
+            .map_or_else(Default::default, MemoryTransport::sent)
     }
 
     pub fn clear_sent_mails(&self) {
@@ -331,5 +330,266 @@ mod tests {
         assert!(html_pt.contains(reset_url));
         assert!(text_pt.contains("15 minutos"));
         assert!(text_pt.contains(reset_url));
+    }
+
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use topcoat::mail::{Receipt, SendError};
+
+    struct FailingTransport;
+
+    impl Transport for FailingTransport {
+        fn send<'a>(&'a self, _cx: &'a Cx, _mail: Mail) -> TransportFuture<'a> {
+            Box::pin(async { Err(SendError::new("smtp down").into()) })
+        }
+    }
+
+    struct CountingTransport(Arc<AtomicUsize>);
+
+    impl Transport for CountingTransport {
+        fn send<'a>(&'a self, _cx: &'a Cx, _mail: Mail) -> TransportFuture<'a> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Receipt::new("counted")) })
+        }
+    }
+
+    fn service_with(
+        transport: impl Transport + 'static,
+        raise_delivery_errors: bool,
+    ) -> MailerService {
+        MailerService {
+            transport: Arc::new(transport),
+            memory_transport: None,
+            default_locale: EN_LOCALE,
+            raise_delivery_errors,
+        }
+    }
+
+    fn config(pairs: &[(&str, &str)]) -> AppConfig {
+        let vars: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        AppConfig::from_lookup_with_fs(|k| vars.get(k).cloned(), false).unwrap()
+    }
+
+    const PROD: [(&str, &str); 2] = [("RAILS_ENV", "production"), ("SECRET_KEY_BASE_DUMMY", "1")];
+
+    fn prod_config(extra: &[(&str, &str)]) -> AppConfig {
+        let mut pairs = PROD.to_vec();
+        pairs.extend_from_slice(extra);
+        config(&pairs)
+    }
+
+    #[test]
+    fn from_config_uses_memory_transport_in_test_env_and_raises_errors() {
+        let svc = MailerService::from_config(&config(&[
+            ("APP_ENV", "test"),
+            ("SMTP_ADDRESS", "smtp.example.com"),
+        ]))
+        .unwrap();
+        assert!(svc.memory_transport().is_some());
+        assert!(svc.raise_delivery_errors);
+    }
+
+    #[test]
+    fn from_config_uses_memory_for_dev_localhost_and_explicit_memory_addresses() {
+        let svc = MailerService::from_config(&config(&[])).unwrap();
+        assert!(svc.memory_transport().is_some());
+        assert!(!svc.raise_delivery_errors);
+
+        let svc = MailerService::from_config(&config(&[("SMTP_ADDRESS", "127.0.0.1")])).unwrap();
+        assert!(svc.memory_transport().is_some());
+
+        let svc =
+            MailerService::from_config(&prod_config(&[("SMTP_ADDRESS", " Memory ")])).unwrap();
+        assert!(svc.memory_transport().is_some());
+        assert!(!svc.raise_delivery_errors);
+    }
+
+    #[tokio::test]
+    async fn from_config_builds_smtp_transports_without_memory_mode() {
+        let cases: Vec<AppConfig> = vec![
+            // production localhost, no credentials: unencrypted
+            prod_config(&[("SMTP_ADDRESS", "localhost")]),
+            prod_config(&[("SMTP_ADDRESS", "127.0.0.1"), ("SMTP_PORT", "1025")]),
+            // implicit TLS relay
+            prod_config(&[("SMTP_ADDRESS", "smtp.example.com"), ("SMTP_PORT", "465")]),
+            // STARTTLS with credentials
+            prod_config(&[
+                ("SMTP_ADDRESS", "smtp.example.com"),
+                ("SMTP_USERNAME", "user"),
+                ("SMTP_PASSWORD", "secret"),
+            ]),
+            // username without password
+            prod_config(&[
+                ("SMTP_ADDRESS", "smtp.example.com"),
+                ("SMTP_USERNAME", "user"),
+            ]),
+            // dev env with credentials + localhost is not memory mode
+            config(&[("SMTP_ADDRESS", "localhost"), ("SMTP_USERNAME", "user")]),
+        ];
+        for cfg in cases {
+            let svc = MailerService::from_config(&cfg).unwrap();
+            assert!(svc.memory_transport().is_none(), "{}", cfg.smtp_address);
+            assert!(!svc.raise_delivery_errors);
+            assert_eq!(svc.sent_mails().len(), 0);
+            svc.clear_sent_mails();
+        }
+    }
+
+    #[test]
+    fn from_config_uses_configured_default_locale() {
+        let svc = MailerService::from_config(&config(&[("APP_LOCALE", "pt-BR")])).unwrap();
+        assert_eq!(svc.default_locale, PT_BR_LOCALE);
+    }
+
+    #[test]
+    fn debug_output_reports_mode_without_secrets() {
+        let mem = format!("{:?}", MailerService::new_memory(EN_LOCALE));
+        assert!(mem.contains("MailerService"));
+        assert!(mem.contains("is_memory: true"));
+        assert!(mem.contains("raise_delivery_errors: true"));
+        let smtp = format!("{:?}", service_with(FailingTransport, false));
+        assert!(smtp.contains("is_memory: false"));
+    }
+
+    #[test]
+    fn non_memory_service_has_no_sent_mails_and_clear_is_a_noop() {
+        let svc = service_with(FailingTransport, false);
+        assert!(svc.memory_transport().is_none());
+        assert_eq!(svc.sent_mails().len(), 0);
+        svc.clear_sent_mails();
+    }
+
+    #[tokio::test]
+    async fn send_without_router_mailer_falls_back_to_service_transport_and_default_locale() {
+        let mailer = MailerService::new_memory(PT_BR_LOCALE);
+        let cx = Cx::new();
+        mailer
+            .send_password_reset(&cx, "carol@example.com", "https://x.test/r")
+            .await
+            .unwrap();
+        let sent = mailer.sent_mails();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject(), "Redefinir sua senha");
+        assert_eq!(sent[0].to(), &[Mailbox::new("carol@example.com").unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn delivery_failure_is_surfaced_only_when_raise_delivery_errors_is_set() {
+        let cx = Cx::new();
+
+        let strict = service_with(FailingTransport, true);
+        let err = strict
+            .send_password_reset_in_locale(&cx, &EN_LOCALE, "a@example.com", "https://x.test/r")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)));
+        assert!(err.to_string().contains("mail delivery failed"));
+
+        let lenient = service_with(FailingTransport, false);
+        lenient
+            .send_password_reset_in_locale(&cx, &EN_LOCALE, "a@example.com", "https://x.test/r")
+            .await
+            .unwrap();
+
+        // Same behaviour when delivery goes through a router-provided `Mailer`.
+        let cx_with_mailer = Cx::new().with(strict.to_topcoat_mailer());
+        assert!(
+            strict
+                .send_password_reset(&cx_with_mailer, "a@example.com", "https://x.test/r")
+                .await
+                .is_err()
+        );
+        let cx_with_mailer = Cx::new().with(lenient.to_topcoat_mailer());
+        assert!(
+            lenient
+                .send_password_reset(&cx_with_mailer, "a@example.com", "https://x.test/r")
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_recipient_is_a_validation_error_and_nothing_is_sent() {
+        let mailer = MailerService::new_memory(EN_LOCALE);
+        let err = mailer
+            .send_password_reset(&Cx::new(), "not-an-email", "https://x.test/r")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)));
+        assert!(err.to_string().contains("invalid recipient mailbox"));
+        assert_eq!(mailer.sent_mails().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn deliver_later_sends_inline_with_memory_transport() {
+        let mailer = MailerService::new_memory(EN_LOCALE);
+        mailer
+            .deliver_password_reset_later(
+                PT_BR_LOCALE,
+                "dave@example.com".to_owned(),
+                "https://x.test/r".to_owned(),
+            )
+            .await;
+        let sent = mailer.sent_mails();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject(), "Redefinir sua senha");
+    }
+
+    #[tokio::test]
+    async fn deliver_later_spawns_background_task_for_live_transports() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mailer = service_with(CountingTransport(Arc::clone(&count)), false);
+        mailer
+            .deliver_password_reset_later(
+                EN_LOCALE,
+                "erin@example.com".to_owned(),
+                "https://x.test/r".to_owned(),
+            )
+            .await;
+        for _ in 0..200 {
+            if count.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_mail_escapes_url_in_html_and_keeps_it_raw_in_text() {
+        let url = "https://x.test/r?a=1&b=<x>\"'";
+        let mail = build_password_reset_mail(&EN_LOCALE, "frank@example.com", url)
+            .await
+            .unwrap();
+        let html = mail.html().unwrap();
+        assert!(html.contains("href=\"https://x.test/r?a=1&amp;b=&lt;x&gt;&quot;&#39;\""));
+        assert!(!html.contains("<x>"));
+        assert!(mail.text().unwrap().contains(url));
+        assert!(!html.contains(LINK_SENTINEL));
+    }
+
+    #[test]
+    fn escape_html_escapes_all_special_characters() {
+        assert_eq!(
+            escape_html("<a href=\"x\">&'</a>"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
+        );
+        assert_eq!(escape_html("plain \u{e9}"), "plain \u{e9}");
+        assert_eq!(escape_html(""), "");
+    }
+
+    #[test]
+    fn shared_transport_delegates_to_inner_transport() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let svc = service_with(CountingTransport(Arc::clone(&count)), false);
+        let _mailer = svc.to_topcoat_mailer();
+        assert_eq!(DEFAULT_FROM_ADDRESS, "from@example.com");
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 }

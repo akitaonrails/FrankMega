@@ -37,6 +37,12 @@ pub fn resolve_plain_in(translation: &Translation<'_>, loc: &Locale) -> String {
 
 /// Replicates Rails `ActionView::Helpers::NumberHelper#number_to_human_size(bytes)`
 /// (binary base 1024, 3 significant digits, trailing insignificant zeros stripped).
+// f64 math mirrors Rails number_to_human_size; values are non-negative and far below 2^52 in practice.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 pub fn format_human_size(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
@@ -72,6 +78,12 @@ pub fn format_human_size(bytes: u64) -> String {
     format!("{formatted} {unit}")
 }
 
+// Rounded non-negative f64 -> u64 mirrors Ruby's Float#round.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn format_three_sig_figs(value: f64) -> String {
     if value >= 1000.0 {
         let rounded = (value / 10.0).round() as u64 * 10;
@@ -109,6 +121,12 @@ fn strip_trailing_decimal_zeros(raw: &str) -> String {
 /// Replicates Rails `time_ago_in_words` / `distance_of_time_in_words` (`include_seconds: false`),
 /// returning the localized duration phrase without `"ago"` / `"há"` so it plugs directly into
 /// `Added { $time } ago` / `Adicionada há { $time }`, `expires_at`, and mailer expiry strings.
+// Minute/hour/day counts are small, non-negative, and rounded like Rails.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 pub fn time_ago_in_words(target: Timestamp, now: Timestamp, locale: &str) -> String {
     let pt = locale.eq_ignore_ascii_case("pt-br") || locale.eq_ignore_ascii_case("pt");
     let distance_secs = target.as_second().abs_diff(now.as_second());
