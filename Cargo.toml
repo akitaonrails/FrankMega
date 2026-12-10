@@ -1,0 +1,77 @@
+[package]
+name = "frank_mega"
+version = "1.0.2"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+topcoat = { version = "0.12.1", default-features = false, features = [
+    "asset",
+    "compression",
+    "cookie",
+    "discover",
+    "fs",
+    "jiff",
+    "l10n",
+    "l10n-datetime",
+    "l10n-fluent",
+    "l10n-number",
+    "mail",
+    "mail-smtp",
+    "metadata",
+    "multipart",
+    "router",
+    "serve",
+    "sse",
+    "tailwind",
+    "view",
+] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-core = "0.3"
+futures-util = "0.3"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "macros",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+jiff = { version = "0.2", features = ["serde"] }
+bcrypt = "0.17"
+totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+webauthn-rs = { version = "0.6.3", features = [
+    "danger-credential-internals",
+    "danger-allow-state-serialisation",
+] }
+webauthn-rs-core = "0.6.3"
+webauthn-rs-proto = "0.6.3"
+serde_cbor_2 = "0.13"
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+flate2 = "1.1"
+base64 = "0.22"
+subtle = "2.6"
+rand = "0.8"
+infer = "0.19"
+mime_guess = "2"
+ipnet = "2"
+governor = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+indexmap = { version = "2", features = ["serde"] }
+url = "2"
+
+[build-dependencies]
+topcoat = { version = "0.12.1", default-features = false, features = ["tailwind"] }
+
+[dev-dependencies]
+tempfile = "3"

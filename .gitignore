@@ -40,3 +40,10 @@
 
 # Ignore coverage reports.
 /coverage/
+
+# Deepwork progress state
+.slim/deepwork/
+
+# Rust / Topcoat build artifacts
+/target/
+/assets/
