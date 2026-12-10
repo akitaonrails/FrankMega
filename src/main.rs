@@ -14,6 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let public_host = config.host.clone();
 
     let state = AppState::from_config(config).await?;
+    let _jobs = frank_mega::jobs::spawn_recurring_jobs(&state);
     let router = build_router(state);
 
     // CRITICAL: Never call `topcoat::start(router)`, because `topcoat::start()` attempts

@@ -325,7 +325,7 @@ flash_webauthn_sessions_create_invalid_credential = Não foi possível autentica
 
 # activerecord.errors.models
 activerecord_errors_models_user_attributes_terms_accepted_accepted = deve ser aceito
-activerecord_errors_models_shared_file_attributes_content_type_file_type_not_allowed = { $type } não é um tipo de arquivo permitido
+activerecord_errors_models_shared_file_attributes_content_type_file_type_not_allowed = { $mime } não é um tipo de arquivo permitido
 activerecord_errors_models_shared_file_attributes_file_file_must_be_attached = deve ser anexado
 activerecord_errors_models_shared_file_attributes_base_quota_exceeded = O envio excederia sua cota de armazenamento (limite de { $quota })
 activerecord_errors_models_shared_file_attributes_base_file_limit_exceeded = O envio excederia seu limite de arquivos ativos
@@ -365,5 +365,12 @@ validation_file_size_positive = Tamanho do arquivo deve ser maior que 0
 validation_file_size_too_large = Tamanho do arquivo deve ser menor ou igual a { $max }
 validation_original_filename_blank = Nome do arquivo não pode ficar em branco
 validation_original_filename_too_long = Nome do arquivo é muito longo (máximo: 255 caracteres)
-validation_content_type_not_allowed = Tipo de conteúdo { $type } não é um tipo de arquivo permitido
+validation_content_type_not_allowed = Tipo de conteúdo { $mime } não é um tipo de arquivo permitido
 validation_file_must_be_attached = Arquivo deve ser anexado
+validation_max_downloads_blank = Downloads máximos não pode ficar em branco
+validation_max_downloads_not_a_number = Downloads máximos não é um número
+validation_ttl_hours_blank = Horas de validade não pode ficar em branco
+validation_ttl_hours_not_a_number = Horas de validade não é um número
+validation_content_type_blank = Tipo de conteúdo não pode ficar em branco
+validation_file_size_blank = Tamanho do arquivo não pode ficar em branco
+validation_file_size_not_a_number = Tamanho do arquivo não é um número

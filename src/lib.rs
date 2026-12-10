@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod i18n;
+pub mod jobs;
 pub mod middleware;
 pub mod routes;
 pub mod services;
@@ -25,8 +26,8 @@ use crate::{
         SecurityHeadersLayer, SessionCsrfLayer, derive_cookie_key,
     },
     services::{
-        mailer::MailerService, notifications::NotificationHub, storage_disk::StorageDisk,
-        webauthn::WebauthnService,
+        chunked_upload_store::ChunkedUploadStore, mailer::MailerService,
+        notifications::NotificationHub, storage_disk::StorageDisk, webauthn::WebauthnService,
     },
 };
 
@@ -40,6 +41,7 @@ pub struct AppState {
     pub ar_encryptor: ArEncryptor,
     pub rails_verifier: RailsVerifier,
     pub storage_disk: StorageDisk,
+    pub chunked_uploads: ChunkedUploadStore,
     pub notifications: NotificationHub,
     pub mailer: MailerService,
     pub rate_limiter: Arc<RateLimitState>,
@@ -59,6 +61,7 @@ impl AppState {
         );
         let rails_verifier = RailsVerifier::new(&config.secret_key_base);
         let storage_disk = StorageDisk::new(&config.storage_path);
+        let chunked_uploads = ChunkedUploadStore::new(&config.tmp_chunk_dir);
         let notifications = NotificationHub::new();
         let mailer = MailerService::from_config(&config)?;
         let rate_limiter = Arc::new(RateLimitState::new());
@@ -74,6 +77,7 @@ impl AppState {
             ar_encryptor,
             rails_verifier,
             storage_disk,
+            chunked_uploads,
             notifications,
             mailer,
             rate_limiter,

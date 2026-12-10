@@ -1,9 +1,8 @@
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use frank_mega::{
-    AppState, build_router,
-    config::{AppConfig, AppEnv},
+    config::AppEnv,
     crypto::{passwords::password_salt_tail_10, totp::generate_totp_code_at},
     db::{
         bans, invitations, sessions, shared_files, timestamp::SqliteTimestamp, users,
@@ -13,277 +12,10 @@ use frank_mega::{
 };
 use jiff::Timestamp;
 use serde_json::{Value as JsonValue, json};
-use tempfile::TempDir;
-use topcoat::router::{
-    Body, HeaderMap, Method, RemoteAddr, Router, StatusCode, request::Request, response::Response,
-    to_bytes,
-};
-use url::Url;
+use topcoat::router::{Body, HeaderMap, Method, StatusCode, request::Request};
 
-struct TestHarness {
-    _dir: TempDir,
-    state: AppState,
-    router: Router,
-}
-
-impl TestHarness {
-    async fn new_with<F>(configure: F) -> Self
-    where
-        F: FnOnce(&mut AppConfig),
-    {
-        let dir = TempDir::new().expect("tempdir");
-        let mut cfg = AppConfig::from_lookup_with_fs(|_| None, false).expect("default config");
-        cfg.env = AppEnv::Test;
-        cfg.host = "mega.akitando.io".to_owned();
-        cfg.force_ssl = true;
-        cfg.setup_token = Some("super-secret-setup-token".to_owned());
-        cfg.database_path = dir.path().join("test.sqlite3");
-        cfg.storage_path = dir.path().join("uploads");
-        cfg.tmp_chunk_dir = dir.path().join("chunks");
-        cfg.webauthn_rp_id = "mega.akitando.io".to_owned();
-        cfg.webauthn_origin = Url::parse("https://mega.akitando.io").unwrap();
-        cfg.smtp_address = "memory".to_owned();
-        configure(&mut cfg);
-
-        let state = AppState::from_config(cfg).await.expect("AppState");
-        let router = build_router(state.clone());
-        Self {
-            _dir: dir,
-            state,
-            router,
-        }
-    }
-
-    async fn new() -> Self {
-        Self::new_with(|_| {}).await
-    }
-
-    fn client(&self, ip: &str) -> TestClient<'_> {
-        TestClient {
-            router: &self.router,
-            host: self.state.config.host.clone(),
-            client_ip: ip.to_owned(),
-            remote_addr: None,
-            user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_owned(),
-            cookies: BTreeMap::new(),
-            extra_headers: Vec::new(),
-        }
-    }
-}
-
-struct TestResponse {
-    status: StatusCode,
-    headers: HeaderMap,
-    body_bytes: Vec<u8>,
-}
-
-impl TestResponse {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body_bytes).into_owned()
-    }
-
-    fn json(&self) -> JsonValue {
-        serde_json::from_slice(&self.body_bytes).expect("valid JSON response")
-    }
-
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.get(name).and_then(|v| v.to_str().ok())
-    }
-
-    fn location(&self) -> Option<&str> {
-        self.header("location")
-    }
-
-    fn set_cookies(&self) -> Vec<String> {
-        self.headers
-            .get_all("set-cookie")
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(str::to_owned))
-            .collect()
-    }
-}
-
-struct TestClient<'a> {
-    router: &'a Router,
-    host: String,
-    client_ip: String,
-    remote_addr: Option<SocketAddr>,
-    user_agent: String,
-    cookies: BTreeMap<String, String>,
-    extra_headers: Vec<(String, String)>,
-}
-
-impl<'a> TestClient<'a> {
-    fn with_host(mut self, host: &str) -> Self {
-        self.host = host.to_owned();
-        self
-    }
-
-    fn with_user_agent(mut self, ua: &str) -> Self {
-        self.user_agent = ua.to_owned();
-        self
-    }
-
-    fn with_remote_addr(mut self, addr: &str) -> Self {
-        self.remote_addr = Some(addr.parse().expect("valid SocketAddr"));
-        self
-    }
-
-    fn set_cookie(&mut self, name: &str, value: &str) {
-        self.cookies.insert(name.to_owned(), value.to_owned());
-    }
-
-    async fn send(
-        &mut self,
-        method: Method,
-        uri: &str,
-        content_type: Option<&str>,
-        extra_headers: &[(&str, &str)],
-        body: impl Into<Body>,
-    ) -> TestResponse {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if !self.host.is_empty() {
-            builder = builder.header("host", &self.host);
-        }
-        if !self.user_agent.is_empty() {
-            builder = builder.header("user-agent", &self.user_agent);
-        }
-        if !self.client_ip.is_empty() {
-            builder = builder.header("x-forwarded-for", &self.client_ip);
-        }
-        if let Some(ct) = content_type {
-            builder = builder.header("content-type", ct);
-        }
-        if !self.cookies.is_empty() {
-            let cookie_hdr = self
-                .cookies
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            builder = builder.header("cookie", cookie_hdr);
-        }
-        for (k, v) in &self.extra_headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-        for (k, v) in extra_headers {
-            builder = builder.header(*k, *v);
-        }
-        if let Some(addr) = self.remote_addr {
-            builder = builder.extension(RemoteAddr(addr));
-        }
-
-        let req = builder.body(body.into()).expect("build request");
-        let resp: Response = self.router.handle(req).await;
-        self.absorb_cookies(&resp);
-
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = to_bytes(resp.into_body(), 10 * 1024 * 1024)
-            .await
-            .expect("read body")
-            .to_vec();
-
-        TestResponse {
-            status,
-            headers,
-            body_bytes: bytes,
-        }
-    }
-
-    fn absorb_cookies(&mut self, resp: &Response) {
-        for val in resp.headers().get_all("set-cookie") {
-            let Ok(raw) = val.to_str() else { continue };
-            let mut segments = raw.split(';');
-            let Some(nv) = segments.next() else { continue };
-            let Some((name, value)) = nv.split_once('=') else {
-                continue;
-            };
-            let name = name.trim();
-            let value = value.trim();
-            let is_removal = value.is_empty()
-                || segments.any(|seg| {
-                    let s = seg.trim().to_ascii_lowercase();
-                    s.starts_with("max-age=0") || s.contains("1970")
-                });
-            if is_removal {
-                self.cookies.remove(name);
-            } else {
-                self.cookies.insert(name.to_owned(), value.to_owned());
-            }
-        }
-    }
-
-    async fn get(&mut self, uri: &str) -> TestResponse {
-        self.send(Method::GET, uri, None, &[], Body::empty()).await
-    }
-
-    async fn post_form(&mut self, uri: &str, pairs: &[(&str, &str)]) -> TestResponse {
-        let encoded = encode_form(pairs);
-        self.send(
-            Method::POST,
-            uri,
-            Some("application/x-www-form-urlencoded"),
-            &[],
-            encoded,
-        )
-        .await
-    }
-
-    async fn post_json(
-        &mut self,
-        uri: &str,
-        csrf_token: &str,
-        payload: &JsonValue,
-    ) -> TestResponse {
-        let body = serde_json::to_vec(payload).unwrap();
-        self.send(
-            Method::POST,
-            uri,
-            Some("application/json"),
-            &[("x-csrf-token", csrf_token)],
-            body,
-        )
-        .await
-    }
-
-    async fn delete_with_csrf(&mut self, uri: &str, csrf_token: &str) -> TestResponse {
-        self.send(
-            Method::DELETE,
-            uri,
-            None,
-            &[("x-csrf-token", csrf_token)],
-            Body::empty(),
-        )
-        .await
-    }
-
-    async fn fetch_csrf_from(&mut self, get_uri: &str) -> String {
-        let resp = self.get(get_uri).await;
-        extract_meta_content(&resp.text(), "csrf-token").unwrap_or_else(|| {
-            panic!(
-                "missing csrf-token meta on {get_uri} (status {})",
-                resp.status
-            )
-        })
-    }
-}
-
-fn encode_form(pairs: &[(&str, &str)]) -> String {
-    let mut ser = url::form_urlencoded::Serializer::new(String::new());
-    for (k, v) in pairs {
-        ser.append_pair(k, v);
-    }
-    ser.finish()
-}
-
-fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
-    let marker = format!("name=\"{meta_name}\" content=\"");
-    let idx = html.find(&marker)?;
-    let rest = &html[idx + marker.len()..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
-}
+mod common;
+use common::*;
 
 // ============================================================================
 // 1. Health Fast-Path, Security Headers, Strict Nonce CSP, AssumeSSL, Host & Browser Gate
@@ -1640,8 +1372,8 @@ async fn profile_password_update_sole_admin_guard_cascade_delete_terms_locales_a
             original_filename: "secret.txt",
             content_type: "text/plain",
             file_size: 17,
-            max_downloads: 5,
-            ttl_hours: 24,
+            max_downloads: frank_mega::db::shared_files::NumericInput::Value(5),
+            ttl_hours: frank_mega::db::shared_files::NumericInput::Value(24),
             blob_key,
             blob_checksum: "dGVzdA==",
             service_name: "local",
@@ -1883,21 +1615,6 @@ async fn controller_rate_limits_and_two_factor_pending_user_limit_and_5min_expir
 // ============================================================================
 // Gate 2 regression tests
 // ============================================================================
-
-async fn login(client: &mut TestClient<'_>, email: &str, password: &str) {
-    let csrf = client.fetch_csrf_from("/session/new").await;
-    let resp = client
-        .post_form(
-            "/session",
-            &[
-                ("authenticity_token", &csrf),
-                ("email_address", email),
-                ("password", password),
-            ],
-        )
-        .await;
-    assert_eq!(resp.status, StatusCode::FOUND, "login for {email} failed");
-}
 
 #[tokio::test]
 async fn duplicate_method_override_params_cannot_dodge_login_throttle() {

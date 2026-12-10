@@ -326,6 +326,40 @@ impl RateLimitState {
         store.check_and_increment(key, limit, period, Instant::now())
     }
 
+    /// `InvalidHashAccessJob`: counts invalid `/d/:hash` hits per IP inside a fixed window and
+    /// returns `true` (resetting the counter) once `max_attempts` is reached.
+    pub fn record_invalid_hash_access(
+        &self,
+        ip: &str,
+        max_attempts: u32,
+        window: Duration,
+    ) -> bool {
+        let key = format!("invalid_hash:{}", ip.trim());
+        let mut store = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let count = match store.buckets.get_mut(&key) {
+            Some(entry) if entry.expires_at > now => {
+                entry.count = entry.count.saturating_add(1);
+                entry.count
+            }
+            _ => {
+                store.buckets.insert(
+                    key.clone(),
+                    WindowEntry {
+                        count: 1,
+                        expires_at: now + window,
+                    },
+                );
+                1
+            }
+        };
+        if count >= max_attempts.max(1) {
+            store.buckets.remove(&key);
+            return true;
+        }
+        false
+    }
+
     /// `SessionsController#create`: 10 requests / 3 minutes per IP.
     pub fn check_sessions_create_limit(&self, ip: &str) -> bool {
         self.check_bucket(

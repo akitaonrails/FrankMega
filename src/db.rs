@@ -134,7 +134,7 @@ mod tests {
     use super::*;
     use crate::{
         crypto::{ar_encryption::ArEncryptor, totp::generate_totp_code_at},
-        db::shared_files::CreateSharedFileInput,
+        db::shared_files::{CreateSharedFileInput, NumericInput},
         services::storage_disk,
     };
 
@@ -249,8 +249,8 @@ mod tests {
                 original_filename: "hello.txt",
                 content_type: "text/plain",
                 file_size: written.byte_size,
-                max_downloads: 2,
-                ttl_hours: 12,
+                max_downloads: NumericInput::Value(2),
+                ttl_hours: NumericInput::Value(12),
                 blob_key,
                 blob_checksum: &written.checksum_md5_b64,
                 service_name: "local",
@@ -436,8 +436,8 @@ mod tests {
                 original_filename: "evil.html",
                 content_type: "text/html",
                 file_size: 100,
-                max_downloads: 5,
-                ttl_hours: 12,
+                max_downloads: NumericInput::Value(5),
+                ttl_hours: NumericInput::Value(12),
                 blob_key: "key0000000000000000000000001",
                 blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
                 service_name: "local",
@@ -457,8 +457,8 @@ mod tests {
                 original_filename: "within_grace.pdf",
                 content_type: "application/pdf",
                 file_size: 1400 * 1024, // 1.4 MiB <= 1 MiB + 0.5 MiB grace
-                max_downloads: 5,
-                ttl_hours: 1,
+                max_downloads: NumericInput::Value(5),
+                ttl_hours: NumericInput::Value(1),
                 blob_key: "key0000000000000000000000002",
                 blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
                 service_name: "local",
@@ -478,8 +478,8 @@ mod tests {
                 original_filename: "over_grace.pdf",
                 content_type: "application/pdf",
                 file_size: 200 * 1024, // 1400 + 200 = 1600 KiB > 1536 KiB
-                max_downloads: 5,
-                ttl_hours: 1,
+                max_downloads: NumericInput::Value(5),
+                ttl_hours: NumericInput::Value(1),
                 blob_key: "key0000000000000000000000003",
                 blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
                 service_name: "local",

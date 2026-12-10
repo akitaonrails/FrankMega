@@ -10,7 +10,6 @@ use crate::{
         timestamp::SqliteTimestamp,
     },
     error::{AppError, AppResult},
-    i18n::format_human_size,
     services::storage_disk,
 };
 
@@ -58,6 +57,26 @@ pub struct SharedFileWithOwner {
     pub updated_at: SqliteTimestamp,
 }
 
+impl SharedFileWithOwner {
+    /// The `shared_files` columns without the owner join.
+    pub fn to_row(&self) -> SharedFileRow {
+        SharedFileRow {
+            id: self.id,
+            user_id: self.user_id,
+            download_hash: self.download_hash.clone(),
+            original_filename: self.original_filename.clone(),
+            content_type: self.content_type.clone(),
+            file_size: self.file_size,
+            max_downloads: self.max_downloads,
+            download_count: self.download_count,
+            ttl_hours: self.ttl_hours,
+            expires_at: self.expires_at,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 impl SharedFileRow {
     pub fn is_active(&self, now: SqliteTimestamp) -> bool {
         self.expires_at > now && self.download_count < self.max_downloads
@@ -96,14 +115,72 @@ impl SharedFileRow {
     }
 }
 
+/// Raw numeric form input as Rails sees it before validation (`numericality` + `presence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericInput {
+    Value(i64),
+    Blank,
+    NotANumber,
+}
+
+impl NumericInput {
+    /// Parses a form value like `Kernel#Float` + ActiveRecord integer cast: blanks are `Blank`,
+    /// integers and finite decimals (truncated) are `Value`, anything else is `NotANumber`.
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim) else {
+            return Self::Blank;
+        };
+        if trimmed.is_empty() {
+            return Self::Blank;
+        }
+        if let Ok(v) = trimmed.parse::<i64>() {
+            return Self::Value(v);
+        }
+        match trimmed.parse::<f64>() {
+            #[allow(clippy::cast_possible_truncation)]
+            Ok(f) if f.is_finite() && f.abs() < 9.0e15 => Self::Value(f.trunc() as i64),
+            _ => Self::NotANumber,
+        }
+    }
+
+    pub fn value(self) -> Option<i64> {
+        match self {
+            Self::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// A single `SharedFile` validation failure, in Rails `errors.full_messages` declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedFileViolation {
+    MaxDownloadsBlank,
+    MaxDownloadsNotANumber,
+    MaxDownloadsRange,
+    TtlHoursBlank,
+    TtlHoursNotANumber,
+    TtlHoursRange,
+    OriginalFilenameBlank,
+    OriginalFilenameTooLong,
+    ContentTypeBlank,
+    FileSizeBlank,
+    FileSizeNotANumber,
+    FileSizePositive,
+    FileSizeTooLarge { max: u64 },
+    ContentTypeNotAllowed { content_type: String },
+    FileMustBeAttached,
+    QuotaExceeded { quota: u64 },
+    FileLimitExceeded,
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateSharedFileInput<'a> {
     pub user_id: i64,
     pub original_filename: &'a str,
     pub content_type: &'a str,
     pub file_size: u64,
-    pub max_downloads: i64,
-    pub ttl_hours: i64,
+    pub max_downloads: NumericInput,
+    pub ttl_hours: NumericInput,
     pub blob_key: &'a str,
     pub blob_checksum: &'a str,
     pub service_name: &'a str,
@@ -113,102 +190,220 @@ pub struct CreateSharedFileInput<'a> {
     pub max_active_files_per_user: usize,
 }
 
-/// Atomically validates MIME allowlist, file size, TTL/max_downloads bounds, user disk quota + grace,
-/// and active file count limit inside `BEGIN IMMEDIATE`, then inserts `active_storage_blobs`,
-/// `shared_files`, and `active_storage_attachments`.
+/// Limits shared by every `SharedFile` validation pass.
+#[derive(Debug, Clone, Copy)]
+pub struct SharedFileLimits {
+    pub default_disk_quota_bytes: u64,
+    pub disk_quota_grace_bytes: u64,
+    pub max_upload_size_bytes: u64,
+    pub max_active_files_per_user: usize,
+}
+
+/// Attachment-dependent fields; `None` models a form submitted without a file.
+#[derive(Debug, Clone, Copy)]
+struct AttachedFile<'a> {
+    original_filename: &'a str,
+    content_type: &'a str,
+    file_size: u64,
+}
+
+fn push_numeric_violations(
+    out: &mut Vec<SharedFileViolation>,
+    input: NumericInput,
+    range: std::ops::RangeInclusive<i64>,
+    violations: [SharedFileViolation; 3],
+) {
+    let [blank, nan, out_of_range] = violations;
+    match input {
+        NumericInput::Blank => {
+            out.push(blank);
+            out.push(nan);
+        }
+        NumericInput::NotANumber => out.push(nan),
+        NumericInput::Value(v) if !range.contains(&v) => out.push(out_of_range),
+        NumericInput::Value(_) => {}
+    }
+}
+
+/// Runs every `SharedFile` validation (`on: :create`) against an open transaction, in Rails order.
+async fn collect_violations(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: i64,
+    max_downloads: NumericInput,
+    ttl_hours: NumericInput,
+    file: Option<AttachedFile<'_>>,
+    limits: SharedFileLimits,
+    now: SqliteTimestamp,
+) -> AppResult<Vec<SharedFileViolation>> {
+    use SharedFileViolation as V;
+    let mut out = Vec::new();
+
+    push_numeric_violations(
+        &mut out,
+        max_downloads,
+        1..=10,
+        [
+            V::MaxDownloadsBlank,
+            V::MaxDownloadsNotANumber,
+            V::MaxDownloadsRange,
+        ],
+    );
+    push_numeric_violations(
+        &mut out,
+        ttl_hours,
+        1..=24,
+        [V::TtlHoursBlank, V::TtlHoursNotANumber, V::TtlHoursRange],
+    );
+
+    let filename = file.map_or("", |f| f.original_filename);
+    if filename.trim().is_empty() {
+        out.push(V::OriginalFilenameBlank);
+    } else if filename.chars().count() > 255 {
+        out.push(V::OriginalFilenameTooLong);
+    }
+    let content_type = file.map_or("", |f| f.content_type);
+    if content_type.trim().is_empty() {
+        out.push(V::ContentTypeBlank);
+    }
+    match file.map(|f| f.file_size) {
+        None => {
+            out.push(V::FileSizeBlank);
+            out.push(V::FileSizeNotANumber);
+        }
+        Some(0) => out.push(V::FileSizePositive),
+        Some(size) if size > limits.max_upload_size_bytes => out.push(V::FileSizeTooLarge {
+            max: limits.max_upload_size_bytes,
+        }),
+        Some(_) => {}
+    }
+
+    if !content_type.trim().is_empty() {
+        let mime_ok: Option<(i64,)> = sqlx::query_as(
+            r#"SELECT "id" FROM "allowed_mime_types" WHERE "mime_type" = ? AND "enabled" = 1 LIMIT 1"#,
+        )
+        .bind(content_type)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if mime_ok.is_none() {
+            out.push(V::ContentTypeNotAllowed {
+                content_type: content_type.to_owned(),
+            });
+        }
+    }
+
+    if file.is_none() {
+        out.push(V::FileMustBeAttached);
+    }
+
+    let user_quota_opt: Option<(Option<i64>,)> =
+        sqlx::query_as(r#"SELECT "disk_quota_bytes" FROM "users" WHERE "id" = ?"#)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((custom_quota,)) = user_quota_opt else {
+        return Err(AppError::NotFound("user not found".to_owned()));
+    };
+
+    if let Some(size) = file.map(|f| f.file_size) {
+        let effective_quota = custom_quota
+            .and_then(|q| u64::try_from(q).ok())
+            .unwrap_or(limits.default_disk_quota_bytes);
+        let (storage_used_i64,): (i64,) = sqlx::query_as(
+            r#"SELECT COALESCE(SUM("file_size"), 0) FROM "shared_files" WHERE "user_id" = ?"#,
+        )
+        .bind(user_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let storage_used = u64::try_from(storage_used_i64.max(0)).unwrap_or(0);
+        if storage_used.saturating_add(size)
+            > effective_quota.saturating_add(limits.disk_quota_grace_bytes)
+        {
+            out.push(V::QuotaExceeded {
+                quota: effective_quota,
+            });
+        }
+    }
+
+    let (active_count_i64,): (i64,) = sqlx::query_as(
+        r#"SELECT COUNT(*) FROM "shared_files"
+           WHERE "user_id" = ? AND "expires_at" > ? AND "download_count" < "max_downloads""#,
+    )
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+    if usize::try_from(active_count_i64.max(0)).unwrap_or(0) >= limits.max_active_files_per_user {
+        out.push(V::FileLimitExceeded);
+    }
+
+    Ok(out)
+}
+
+/// Validation result for a direct upload submitted without any file (`params[:file]` blank).
+pub async fn validate_without_file(
+    db: &DbPool,
+    user_id: i64,
+    max_downloads: NumericInput,
+    ttl_hours: NumericInput,
+    limits: SharedFileLimits,
+) -> AppResult<Vec<SharedFileViolation>> {
+    let mut conn = db.pool().acquire().await?;
+    collect_violations(
+        &mut conn,
+        user_id,
+        max_downloads,
+        ttl_hours,
+        None,
+        limits,
+        SqliteTimestamp::now(),
+    )
+    .await
+}
+
+/// Atomically validates every `SharedFile` rule (numeric ranges, filename, size, MIME allowlist,
+/// disk quota + grace, active file count) inside `BEGIN IMMEDIATE`, then inserts
+/// `active_storage_blobs`, `shared_files`, and `active_storage_attachments`.
+/// Returns `AppError::SharedFileInvalid` carrying all violations in Rails order.
 pub async fn create_with_blob(
     db: &DbPool,
     input: &CreateSharedFileInput<'_>,
 ) -> AppResult<SharedFileRow> {
-    if input.original_filename.is_empty() || input.original_filename.chars().count() > 255 {
-        return Err(AppError::Validation(
-            "Original filename is invalid or exceeds 255 characters".to_owned(),
-        ));
-    }
-    if !(1..=10).contains(&input.max_downloads) {
-        return Err(AppError::Validation(
-            "Max downloads must be in 1..10".to_owned(),
-        ));
-    }
-    if !(1..=24).contains(&input.ttl_hours) {
-        return Err(AppError::Validation(
-            "Ttl hours must be in 1..24".to_owned(),
-        ));
-    }
-    if input.file_size == 0 || input.file_size > input.max_upload_size_bytes {
-        return Err(AppError::Validation(format!(
-            "File size must be between 1 Byte and {}",
-            format_human_size(input.max_upload_size_bytes)
-        )));
+    let limits = SharedFileLimits {
+        default_disk_quota_bytes: input.default_disk_quota_bytes,
+        disk_quota_grace_bytes: input.disk_quota_grace_bytes,
+        max_upload_size_bytes: input.max_upload_size_bytes,
+        max_active_files_per_user: input.max_active_files_per_user,
+    };
+
+    let mut tx = db.begin_immediate().await?;
+    let now = SqliteTimestamp::now();
+
+    let violations = collect_violations(
+        tx.conn(),
+        input.user_id,
+        input.max_downloads,
+        input.ttl_hours,
+        Some(AttachedFile {
+            original_filename: input.original_filename,
+            content_type: input.content_type,
+            file_size: input.file_size,
+        }),
+        limits,
+        now,
+    )
+    .await?;
+    let (Some(max_downloads), Some(ttl_hours)) =
+        (input.max_downloads.value(), input.ttl_hours.value())
+    else {
+        return Err(AppError::SharedFileInvalid(violations));
+    };
+    if !violations.is_empty() {
+        return Err(AppError::SharedFileInvalid(violations));
     }
 
     let file_size_i64 = i64::try_from(input.file_size)
         .map_err(|_| AppError::Validation("File size overflow".to_owned()))?;
 
-    let mut tx = db.begin_immediate().await?;
-    let now = SqliteTimestamp::now();
-
-    // 1. Verify MIME type is enabled
-    let mime_ok: Option<(i64,)> = sqlx::query_as(
-        r#"SELECT "id" FROM "allowed_mime_types" WHERE "mime_type" = ? AND "enabled" = 1 LIMIT 1"#,
-    )
-    .bind(input.content_type)
-    .fetch_optional(tx.conn())
-    .await?;
-    if mime_ok.is_none() {
-        return Err(AppError::Validation(format!(
-            "{} is not an allowed file type",
-            input.content_type
-        )));
-    }
-
-    // 2. Verify user exists and check quota + 100 MiB grace buffer
-    let user_quota_opt: Option<(Option<i64>,)> =
-        sqlx::query_as(r#"SELECT "disk_quota_bytes" FROM "users" WHERE "id" = ?"#)
-            .bind(input.user_id)
-            .fetch_optional(tx.conn())
-            .await?;
-    let Some((custom_quota,)) = user_quota_opt else {
-        return Err(AppError::NotFound("user not found".to_owned()));
-    };
-    let effective_quota = custom_quota
-        .and_then(|q| u64::try_from(q).ok())
-        .unwrap_or(input.default_disk_quota_bytes);
-
-    let (storage_used_i64,): (i64,) = sqlx::query_as(
-        r#"SELECT COALESCE(SUM("file_size"), 0) FROM "shared_files" WHERE "user_id" = ?"#,
-    )
-    .bind(input.user_id)
-    .fetch_one(tx.conn())
-    .await?;
-    let storage_used = u64::try_from(storage_used_i64.max(0)).unwrap_or(0);
-
-    if storage_used.saturating_add(input.file_size)
-        > effective_quota.saturating_add(input.disk_quota_grace_bytes)
-    {
-        return Err(AppError::Validation(format!(
-            "Upload would exceed your storage quota ({} limit)",
-            format_human_size(effective_quota)
-        )));
-    }
-
-    // 3. Verify active file count < max_active_files_per_user
-    let (active_count_i64,): (i64,) = sqlx::query_as(
-        r#"SELECT COUNT(*) FROM "shared_files"
-           WHERE "user_id" = ? AND "expires_at" > ? AND "download_count" < "max_downloads""#,
-    )
-    .bind(input.user_id)
-    .bind(now)
-    .fetch_one(tx.conn())
-    .await?;
-    let active_count = usize::try_from(active_count_i64.max(0)).unwrap_or(0);
-    if active_count >= input.max_active_files_per_user {
-        return Err(AppError::Validation(
-            "Upload would exceed your active file limit".to_owned(),
-        ));
-    }
-
-    // 4. Insert blob, shared_file, and attachment
     let blob_id = active_storage::insert_blob_in_tx(
         tx.conn(),
         &NewBlobParams {
@@ -224,7 +419,7 @@ pub async fn create_with_blob(
     .await?;
 
     let download_hash = urlsafe_base64_24();
-    let expires_at = now.add_hours(input.ttl_hours);
+    let expires_at = now.add_hours(ttl_hours);
 
     let done = sqlx::query(
         r#"INSERT INTO "shared_files"
@@ -237,8 +432,8 @@ pub async fn create_with_blob(
     .bind(input.original_filename)
     .bind(input.content_type)
     .bind(file_size_i64)
-    .bind(input.max_downloads)
-    .bind(input.ttl_hours)
+    .bind(max_downloads)
+    .bind(ttl_hours)
     .bind(expires_at)
     .bind(now)
     .bind(now)

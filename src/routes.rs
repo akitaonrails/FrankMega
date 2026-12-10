@@ -1,4 +1,7 @@
-pub mod dashboard_stub;
+pub mod chunked_uploads;
+pub mod downloads;
+pub mod fallback;
+pub mod notifications;
 pub mod passwords;
 pub mod profiles;
 pub mod registrations;
@@ -8,6 +11,7 @@ pub mod static_icons;
 pub mod terms;
 pub mod two_factor;
 pub mod two_factor_sessions;
+pub mod uploads;
 pub mod webauthn;
 
 use serde_json::Value as JsonValue;
@@ -65,11 +69,24 @@ pub fn register_routes(builder: RouterBuilder) -> RouterBuilder {
         .route(profiles::profile_destroy)
         // Terms of Service
         .route(terms::terms_show)
-        // Authenticated dashboard placeholder (`/` and `/uploads/new`) + Auth-first catch-all
-        .route(dashboard_stub::root_dashboard)
-        .route(dashboard_stub::uploads_new_placeholder)
-        .route(dashboard_stub::root_unmatched_method)
-        .route(dashboard_stub::catch_all_not_found)
+        // Uploads dashboard, direct + chunked uploads
+        .route(uploads::root_dashboard)
+        .route(uploads::uploads_new)
+        .route(uploads::uploads_create)
+        .route(uploads::uploads_show)
+        .route(uploads::uploads_destroy)
+        .route(chunked_uploads::chunked_start)
+        .route(chunked_uploads::chunked_chunk)
+        .route(chunked_uploads::chunked_complete)
+        // Public downloads
+        .route(downloads::download_show)
+        .route(downloads::download_file)
+        .route(downloads::download_preview)
+        // Real-time notifications (SSE)
+        .route(notifications::notifications_stream)
+        // Auth-first catch-all
+        .route(fallback::root_unmatched_method)
+        .route(fallback::catch_all_not_found)
 }
 
 fn response_with(status: StatusCode, content_type: &'static str, body: Body) -> Response {
@@ -145,4 +162,67 @@ pub(crate) fn collect_password_errors(
         };
         errors.push(msg);
     }
+}
+
+/// Converts an internal error into a Topcoat 500 error.
+pub(crate) fn internal_error(err: impl std::fmt::Display) -> topcoat::Error {
+    std::io::Error::other(err.to_string()).into()
+}
+
+/// Rails production `public/400.html` (`ActionController::ParameterMissing`).
+pub(crate) fn bad_request() -> Response {
+    response_with(
+        StatusCode::BAD_REQUEST,
+        "text/html; charset=utf-8",
+        Body::from(include_str!("../public/400.html")),
+    )
+}
+
+/// Localized `SharedFile#errors.full_messages`.
+pub(crate) fn shared_file_error_messages(
+    cx: &Cx,
+    violations: &[crate::db::shared_files::SharedFileViolation],
+) -> Vec<String> {
+    use crate::db::shared_files::SharedFileViolation as V;
+    violations
+        .iter()
+        .map(|v| match v {
+            V::MaxDownloadsBlank => resolve_plain(&t!(validation_max_downloads_blank), cx),
+            V::MaxDownloadsNotANumber => {
+                resolve_plain(&t!(validation_max_downloads_not_a_number), cx)
+            }
+            V::MaxDownloadsRange => resolve_plain(&t!(validation_max_downloads_range), cx),
+            V::TtlHoursBlank => resolve_plain(&t!(validation_ttl_hours_blank), cx),
+            V::TtlHoursNotANumber => resolve_plain(&t!(validation_ttl_hours_not_a_number), cx),
+            V::TtlHoursRange => resolve_plain(&t!(validation_ttl_hours_range), cx),
+            V::OriginalFilenameBlank => resolve_plain(&t!(validation_original_filename_blank), cx),
+            V::OriginalFilenameTooLong => {
+                resolve_plain(&t!(validation_original_filename_too_long), cx)
+            }
+            V::ContentTypeBlank => resolve_plain(&t!(validation_content_type_blank), cx),
+            V::FileSizeBlank => resolve_plain(&t!(validation_file_size_blank), cx),
+            V::FileSizeNotANumber => resolve_plain(&t!(validation_file_size_not_a_number), cx),
+            V::FileSizePositive => resolve_plain(&t!(validation_file_size_positive), cx),
+            V::FileSizeTooLarge { max } => resolve_plain(
+                &t!(validation_file_size_too_large, max: max.to_string()),
+                cx,
+            ),
+            V::ContentTypeNotAllowed { content_type } => resolve_plain(
+                &t!(validation_content_type_not_allowed, mime: content_type.clone()),
+                cx,
+            ),
+            V::FileMustBeAttached => resolve_plain(&t!(validation_file_must_be_attached), cx),
+            V::QuotaExceeded { quota } => resolve_plain(
+                &t!(
+                    activerecord_errors_models_shared_file_attributes_base_quota_exceeded,
+                    quota: crate::i18n::format_human_size(*quota),
+                ),
+                cx,
+            ),
+            V::FileLimitExceeded => resolve_plain(
+                &t!(activerecord_errors_models_shared_file_attributes_base_file_limit_exceeded),
+                cx,
+            ),
+        })
+        .collect()
 }

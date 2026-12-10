@@ -325,7 +325,7 @@ flash_webauthn_sessions_create_invalid_credential = Unable to authenticate with 
 
 # activerecord.errors.models
 activerecord_errors_models_user_attributes_terms_accepted_accepted = must be accepted
-activerecord_errors_models_shared_file_attributes_content_type_file_type_not_allowed = { $type } is not an allowed file type
+activerecord_errors_models_shared_file_attributes_content_type_file_type_not_allowed = { $mime } is not an allowed file type
 activerecord_errors_models_shared_file_attributes_file_file_must_be_attached = must be attached
 activerecord_errors_models_shared_file_attributes_base_quota_exceeded = Upload would exceed your storage quota ({ $quota } limit)
 activerecord_errors_models_shared_file_attributes_base_file_limit_exceeded = Upload would exceed your active file limit
@@ -365,5 +365,12 @@ validation_file_size_positive = File size must be greater than 0
 validation_file_size_too_large = File size must be less than or equal to { $max }
 validation_original_filename_blank = Original filename can't be blank
 validation_original_filename_too_long = Original filename is too long (maximum is 255 characters)
-validation_content_type_not_allowed = Content type { $type } is not an allowed file type
+validation_content_type_not_allowed = Content type { $mime } is not an allowed file type
 validation_file_must_be_attached = File must be attached
+validation_max_downloads_blank = Max downloads can't be blank
+validation_max_downloads_not_a_number = Max downloads is not a number
+validation_ttl_hours_blank = Ttl hours can't be blank
+validation_ttl_hours_not_a_number = Ttl hours is not a number
+validation_content_type_blank = Content type can't be blank
+validation_file_size_blank = File size can't be blank
+validation_file_size_not_a_number = File size is not a number

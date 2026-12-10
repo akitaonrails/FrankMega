@@ -424,7 +424,8 @@ pub fn is_secure_cookie(cx: &Cx) -> bool {
     state.config.force_ssl || request_meta(cx).effective_scheme == "https"
 }
 
-fn invalid_csrf_response() -> Response {
+/// `ActionController::InvalidAuthenticityToken` -> 422 plain text.
+pub(crate) fn invalid_csrf_response() -> Response {
     let mut resp = Response::new(Body::from("Invalid authenticity token\n"));
     *resp.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     resp.headers_mut().insert(

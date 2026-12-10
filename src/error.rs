@@ -25,6 +25,9 @@ pub enum AppError {
 
     #[error("conflict: {0}")]
     Conflict(String),
+
+    #[error("shared file validation failed: {0:?}")]
+    SharedFileInvalid(Vec<crate::db::shared_files::SharedFileViolation>),
 }
 
 pub type AppResult<T> = Result<T, AppError>;
