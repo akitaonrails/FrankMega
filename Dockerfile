@@ -48,7 +48,7 @@ COPY --from=build /out/assets /usr/local/bin/assets
 
 # The server bootstraps the SQLite schema and default MIME types on start, enforces
 # MAX_REQUEST_BODY itself, and never logs request paths (capability URLs).
-ENV RAILS_ENV="production" \
+ENV APP_ENV="production" \
     STORAGE_PATH="/rails/storage/uploads" \
     TMP_CHUNK_DIR="/rails/tmp/chunked_uploads"
 

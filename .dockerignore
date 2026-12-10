@@ -11,8 +11,6 @@
 /storage/*
 /tmp/*
 /log/
-/app/
-/config/
 /.env*
 /bin/
 *.md
