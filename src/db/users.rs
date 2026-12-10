@@ -6,7 +6,8 @@ use sqlx::{FromRow, SqlitePool};
 use crate::{
     crypto::{
         ar_encryption::ArEncryptor,
-        passwords::{hash_password, verify_password},
+        passwords::{hash_password, password_salt_tail_10, verify_password},
+        tokens::constant_time_eq,
         totp::verify_totp_with_drift,
     },
     db::{DbPool, active_storage, invitations, timestamp::SqliteTimestamp},
@@ -397,6 +398,52 @@ pub async fn update_password(
         .execute(pool)
         .await?;
     Ok(digest)
+}
+
+/// Atomically updates `password_digest` and revokes all active `sessions` for `user_id` inside
+/// `BEGIN IMMEDIATE`, verifying in constant time that the user's current 10-character bcrypt salt tail
+/// still matches `expected_salt`. Returns `Ok(false)` without mutating state if the user is missing or
+/// the token salt has already been consumed.
+pub async fn reset_password_with_salt_and_revoke_sessions(
+    db: &DbPool,
+    user_id: i64,
+    expected_salt: &str,
+    new_password_digest: &str,
+    now: SqliteTimestamp,
+) -> AppResult<bool> {
+    let mut tx = db.begin_immediate().await?;
+
+    let row: Option<(String,)> =
+        sqlx::query_as(r#"SELECT "password_digest" FROM "users" WHERE "id" = ?"#)
+            .bind(user_id)
+            .fetch_optional(tx.conn())
+            .await?;
+
+    let salt_matches = row.as_ref().is_some_and(|(digest,)| {
+        password_salt_tail_10(digest)
+            .ok()
+            .is_some_and(|actual| constant_time_eq(actual.as_bytes(), expected_salt.as_bytes()))
+    });
+
+    if !salt_matches {
+        let _ = tx.rollback().await;
+        return Ok(false);
+    }
+
+    sqlx::query(r#"UPDATE "users" SET "password_digest" = ?, "updated_at" = ? WHERE "id" = ?"#)
+        .bind(new_password_digest)
+        .bind(now)
+        .bind(user_id)
+        .execute(tx.conn())
+        .await?;
+
+    sqlx::query(r#"DELETE FROM "sessions" WHERE "user_id" = ?"#)
+        .bind(user_id)
+        .execute(tx.conn())
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub async fn update_admin_fields(
