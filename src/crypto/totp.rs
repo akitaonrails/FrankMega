@@ -1,7 +1,7 @@
 use qrcode::{QrCode, render::svg};
 use rand::Rng;
 use std::fmt::Write as _;
-use totp_rs::{Algorithm, TOTP};
+use totp_rs::{Algorithm, Builder, Totp};
 
 use crate::{
     crypto::tokens::constant_time_eq,
@@ -10,7 +10,7 @@ use crate::{
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 pub const TOTP_PERIOD_SECS: u64 = 30;
-pub const TOTP_DIGITS: usize = 6;
+pub const TOTP_DIGITS: u8 = 6;
 
 /// Generates a 20-byte (160-bit) CSPRNG secret encoded as 32 uppercase RFC 4648 Base32 chars
 /// without padding, matching `ROTP::Base32.random`.
@@ -55,7 +55,7 @@ pub fn render_qr_svg(content: &str) -> AppResult<String> {
 /// Generates the 6-digit TOTP code at `unix_secs` (primarily for verification and tests).
 pub fn generate_totp_code_at(secret_base32: &str, unix_secs: u64) -> AppResult<String> {
     let totp = build_totp(secret_base32)?;
-    Ok(totp.generate(unix_secs))
+    Ok(totp.generate(unix_secs).to_string())
 }
 
 /// Verifies a 6-digit TOTP code allowing `+-1` 30-second step (`drift_behind: 30, drift_ahead: 30`)
@@ -73,7 +73,7 @@ pub fn verify_totp_with_drift(
         return None;
     }
     let trimmed = submitted_code.trim();
-    if trimmed.len() != TOTP_DIGITS || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+    if trimmed.len() != usize::from(TOTP_DIGITS) || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
 
@@ -96,7 +96,7 @@ pub fn verify_totp_with_drift(
     let mut matched_step: Option<u64> = None;
     for step in candidate_steps {
         let step_ts = step * TOTP_PERIOD_SECS;
-        let expected = totp.generate(step_ts);
+        let expected = totp.generate(step_ts).to_string();
         if constant_time_eq(trimmed.as_bytes(), expected.as_bytes()) && matched_step.is_none() {
             matched_step = Some(step);
         }
@@ -114,22 +114,20 @@ pub fn verify_totp_with_drift(
     Some(matched_step_ts)
 }
 
-fn build_totp(secret_base32: &str) -> AppResult<TOTP> {
+fn build_totp(secret_base32: &str) -> AppResult<Totp> {
     let secret_bytes = base32_decode(secret_base32)?;
     if secret_bytes.is_empty() {
         return Err(AppError::Crypto("empty TOTP secret".to_owned()));
     }
-    // Use `new_unchecked` so existing short Base32 secrets (e.g. 80-bit / 16-char ROTP test secrets)
-    // as well as 160-bit / 32-char production secrets verify identically to Ruby's `rotp`.
-    Ok(TOTP::new_unchecked(
-        Algorithm::SHA1,
-        TOTP_DIGITS,
-        1,
-        TOTP_PERIOD_SECS,
-        secret_bytes,
-        None,
-        String::new(),
-    ))
+    // `build_noncompliant` skips the RFC secret-length check so existing short Base32 secrets
+    // (e.g. 80-bit / 16-char ROTP test secrets) as well as 160-bit / 32-char production secrets
+    // verify identically to Ruby's `rotp`. Drift is handled by `verify_totp_with_drift`.
+    Ok(Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(TOTP_DIGITS)
+        .with_step_duration(TOTP_PERIOD_SECS)
+        .with_secret(secret_bytes)
+        .build_noncompliant())
 }
 
 fn normalize_base32(input: &str) -> String {
@@ -223,6 +221,23 @@ mod tests {
         assert!(svg.contains("<svg"));
         assert!(svg.contains("</svg>"));
         assert!(svg.contains("<path"));
+    }
+
+    #[test]
+    fn matches_rfc6238_sha1_vectors() {
+        // RFC 6238 Appendix B secret "12345678901234567890" (ASCII), truncated to 6 digits.
+        let secret = base32_encode(b"12345678901234567890");
+        for (time, code) in [
+            (59, "287082"),
+            (1_111_111_109, "081804"),
+            (2_000_000_000, "279037"),
+        ] {
+            assert_eq!(
+                generate_totp_code_at(&secret, time).unwrap(),
+                code,
+                "t={time}"
+            );
+        }
     }
 
     #[test]
