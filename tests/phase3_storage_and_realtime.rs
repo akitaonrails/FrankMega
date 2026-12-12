@@ -768,12 +768,14 @@ async fn invalid_hash_access_bans_ip_after_threshold() {
         assert_eq!(resp.status, StatusCode::NOT_FOUND);
         assert!(resp.text().contains("Link Not Found"));
     }
-    // The ban is recorded asynchronously.
+    // The ban is recorded asynchronously. Poll the same cached check the middleware uses: the
+    // database row lands before the job updates the cache.
     let mut banned = false;
     for _ in 0..50 {
-        if bans::is_ip_banned(h.state.db.pool(), "192.0.2.66", SqliteTimestamp::now())
+        if h.state
+            .rate_limiter
+            .is_ip_banned(&h.state, "192.0.2.66")
             .await
-            .unwrap()
         {
             banned = true;
             break;

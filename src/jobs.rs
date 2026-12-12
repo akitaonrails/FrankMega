@@ -106,7 +106,7 @@ pub async fn record_invalid_hash_access(state: &AppState, ip: &str) -> bool {
     .await
     {
         Ok(_) => {
-            state.rate_limiter.invalidate_ban_cache(ip);
+            state.rate_limiter.mark_ip_banned(ip);
             true
         }
         Err(e) => {
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_invalid_hash_access_bans_after_threshold_and_invalidates_cache() {
+    async fn record_invalid_hash_access_bans_after_threshold_and_updates_cache() {
         let (_dir, state) = test_state(|cfg| {
             cfg.enable_banning = true;
             cfg.max_invalid_hash_attempts = 3;
@@ -315,7 +315,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        // The cached "not banned" verdict was invalidated by the job.
+        // The cached "not banned" verdict was replaced by the job.
         assert!(state.rate_limiter.is_ip_banned(&state, ip).await);
         // Other IPs are unaffected.
         assert!(!record_invalid_hash_access(&state, "198.51.100.8").await);

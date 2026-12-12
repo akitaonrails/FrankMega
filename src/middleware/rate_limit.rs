@@ -275,6 +275,16 @@ impl RateLimitState {
         cache.remove(ip_address.trim());
     }
 
+    /// Records a ban that was just written to the database. Overwriting (rather than removing)
+    /// the entry means requests stop being served from a stale "not banned" verdict at once.
+    pub fn mark_ip_banned(&self, ip_address: &str) {
+        let mut cache = self
+            .ban_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert(ip_address.trim().to_owned(), (true, Instant::now()));
+    }
+
     pub fn clear_ban_cache(&self) {
         let mut cache = self
             .ban_cache
@@ -314,6 +324,12 @@ impl RateLimitState {
             .ban_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // A ban marked while this lookup was in flight is newer than the database read: keep it.
+        if let Some(&(true, marked_at)) = cache.get(ip)
+            && marked_at >= now_inst
+        {
+            return true;
+        }
         if cache.len() >= 4096 {
             cache.retain(|_, (_, ts)| now_inst.saturating_duration_since(*ts) < BAN_CACHE_TTL);
         }
