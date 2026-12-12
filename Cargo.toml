@@ -43,7 +43,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 jiff = { version = "1", features = ["serde"] }
 bcrypt = "0.19"
-totp-rs = { version = "5", features = ["otpauth", "gen_secret"] }
+totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 webauthn-rs = { version = "0.6.3", features = [
     "danger-credential-internals",
