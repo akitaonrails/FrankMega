@@ -1164,7 +1164,7 @@ name = "frank_mega"
 version = "2.0.0"
 dependencies = [
  "aes-gcm 0.11.1",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bcrypt",
  "bytes",
  "flate2",
