@@ -46,12 +46,8 @@ async fn non_ascii_download_filename_is_transliterated_like_rails() {
     let mut anon = h.client("203.0.113.61");
     let page = anon.get(&format!("/d/{}", file.download_hash)).await;
     assert_eq!(page.status, StatusCode::OK);
-    let token = extract_meta_content(&page.text(), "csrf-token").unwrap();
     let dl = anon
-        .post_form(
-            &format!("/d/{}/file", file.download_hash),
-            &[("authenticity_token", &token)],
-        )
+        .post_form(&format!("/d/{}/file", file.download_hash), &[])
         .await;
     assert_eq!(dl.status, StatusCode::OK);
     assert_eq!(dl.body_bytes, b"accented");

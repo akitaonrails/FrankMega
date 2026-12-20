@@ -16,10 +16,7 @@ use crate::{
         reset_ephemeral_session, see_other_redirect, set_flash_alert, start_new_session_for,
         terminate_session, with_ephemeral_session,
     },
-    ui::{
-        INPUT_CLASS, LABEL_CLASS, app_shell, centered_card, csrf_input, flash_banners,
-        render_html_response,
-    },
+    ui::{INPUT_CLASS, LABEL_CLASS, app_shell, centered_card, flash_banners, render_html_response},
 };
 
 #[route(GET "/session/new")]
@@ -93,6 +90,15 @@ pub async fn session_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
 
 #[route(DELETE "/session")]
 pub async fn session_destroy(cx: &Cx) -> TopcoatResult<Response> {
+    destroy_session_handler(cx).await
+}
+
+#[route(POST "/session/delete")]
+pub async fn session_destroy_post(cx: &Cx) -> TopcoatResult<Response> {
+    destroy_session_handler(cx).await
+}
+
+async fn destroy_session_handler(cx: &Cx) -> TopcoatResult<Response> {
     let _auth = require_user(cx).await?;
     terminate_session(cx).await?;
     Ok(see_other_redirect("/session/new"))
@@ -116,8 +122,6 @@ async fn login_card(cx: &Cx) -> TopcoatResult<impl View> {
                 data-controller="webauthn"
                 data-webauthn-challenge-url-value="/webauthn/session/new"
             >
-                csrf_input()
-
                 <div>
                     <label for="email_address" class=(LABEL_CLASS)>
                         "Email address"

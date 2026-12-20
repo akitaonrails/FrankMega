@@ -9,11 +9,12 @@ pub mod routes;
 pub mod services;
 pub mod ui;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use topcoat::{
     asset::RouterBuilderAssetExt,
     router::{BodyLimit, OriginPolicy, Router, TrustedProxies},
+    session::{SessionLifetime, SessionTokenStore},
 };
 
 use crate::{
@@ -22,8 +23,8 @@ use crate::{
     db::DbPool,
     error::AppResult,
     middleware::{
-        BrowserGateLayer, HostAndSslLayer, RateLimitLayer, RateLimitState, RedactedLogLayer,
-        SecurityHeadersLayer, SessionCsrfLayer, derive_cookie_key,
+        AppSessionTokenStore, BrowserGateLayer, HostAndSslLayer, RateLimitLayer, RateLimitState,
+        RedactedLogLayer, SecurityHeadersLayer, SessionCsrfLayer, derive_cookie_key,
     },
     services::{
         chunked_upload_store::ChunkedUploadStore, mailer::MailerService,
@@ -148,6 +149,9 @@ pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_request_body;
     let origin_policy = build_origin_policy(&state.config);
     let cookie_key = state.cookie_key.clone();
+    let session_lifetime = SessionLifetime(Duration::from_secs(
+        state.config.session_lifetime_hours.saturating_mul(3600),
+    ));
     let topcoat_mailer = state.mailer.to_topcoat_mailer();
 
     let builder = Router::builder()
@@ -156,6 +160,8 @@ pub fn build_router(state: AppState) -> Router {
         .with(origin_policy)
         .with(locale)
         .with(cookie_key)
+        .with(session_lifetime)
+        .with(SessionTokenStore::new(AppSessionTokenStore))
         .with(topcoat_mailer)
         .assets(ui::load_asset_config())
         .with(state);

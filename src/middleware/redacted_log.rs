@@ -4,9 +4,8 @@ use topcoat::{
     context::Cx,
     router::{
         Body, Layer, LayerFuture, Method, Next, Path, StatusCode,
-        error::RewriteError,
         header::{CONTENT_TYPE, HeaderValue},
-        request::{method, original_method, original_uri, uri},
+        request::{method, uri},
         response::{IntoResponse, Response},
     },
 };
@@ -54,11 +53,6 @@ impl Layer for RedactedLogLayer {
                     Ok(response)
                 }
                 Err(err) => {
-                    // Do not log intermediate `_method` internal rewrites; the rewritten
-                    // dispatch logs the final HTTP status code once.
-                    if err.is::<RewriteError>() {
-                        return Err(err);
-                    }
                     let response = err.into_response(cx)?;
                     log_redacted(cx, response.status(), start.elapsed());
                     Ok(response)
@@ -69,29 +63,15 @@ impl Layer for RedactedLogLayer {
 }
 
 fn log_redacted(cx: &Cx, status: StatusCode, elapsed: std::time::Duration) {
-    let orig_method = original_method(cx);
-    let eff_method = method(cx);
-    let redacted = redact_capability_path(original_uri(cx).path());
+    let redacted = redact_capability_path(uri(cx).path());
     let duration_ms = elapsed.as_secs_f64() * 1000.0;
-
-    if orig_method == eff_method {
-        tracing::info!(
-            method = %eff_method,
-            path = %redacted,
-            status = status.as_u16(),
-            duration_ms = format_args!("{duration_ms:.2}"),
-            "HTTP request completed"
-        );
-    } else {
-        tracing::info!(
-            method = %eff_method,
-            original_method = %orig_method,
-            path = %redacted,
-            status = status.as_u16(),
-            duration_ms = format_args!("{duration_ms:.2}"),
-            "HTTP request completed"
-        );
-    }
+    tracing::info!(
+        method = %method(cx),
+        path = %redacted,
+        status = status.as_u16(),
+        duration_ms = format_args!("{duration_ms:.2}"),
+        "HTTP request completed"
+    );
 }
 
 /// Scrubs capability-bearing URL segments before writing to logs, matching and extending

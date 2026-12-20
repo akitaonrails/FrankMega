@@ -44,10 +44,12 @@ pub fn register_routes(builder: RouterBuilder) -> RouterBuilder {
         .route(sessions::session_new)
         .route(sessions::session_create)
         .route(sessions::session_destroy)
+        .route(sessions::session_destroy_post)
         // TOTP 2FA management
         .route(two_factor::two_factor_new)
         .route(two_factor::two_factor_create)
         .route(two_factor::two_factor_destroy)
+        .route(two_factor::two_factor_destroy_post)
         // TOTP 2FA login challenge
         .route(two_factor_sessions::two_factor_session_new)
         .route(two_factor_sessions::two_factor_session_create)
@@ -69,6 +71,7 @@ pub fn register_routes(builder: RouterBuilder) -> RouterBuilder {
         .route(profiles::profile_show)
         .route(profiles::profile_update)
         .route(profiles::profile_destroy)
+        .route(profiles::profile_destroy_post)
         // Terms of Service
         .route(terms::terms_show)
         // Uploads dashboard, direct + chunked uploads
@@ -95,6 +98,7 @@ pub fn register_routes(builder: RouterBuilder) -> RouterBuilder {
         .route(admin::admin_users_edit)
         .route(admin::admin_users_update)
         .route(admin::admin_users_destroy)
+        .route(admin::admin_users_destroy_post)
         .route(admin::admin_users_ban)
         .route(admin::admin_users_unban)
         .route(admin::admin_users_reset_password)

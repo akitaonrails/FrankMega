@@ -21,10 +21,7 @@ use crate::{
     },
     error::AppError,
     i18n::{format_human_size, t, time_ago_in_words},
-    middleware::{
-        found_redirect, is_csrf_verified, request_meta, require_user,
-        session_csrf::invalid_csrf_response, set_flash_notice, verify_csrf_token,
-    },
+    middleware::{found_redirect, request_meta, require_user, set_flash_notice},
     routes::{bad_request, internal_error, record_not_found, shared_file_error_messages},
     services::{
         filename_sanitizer::sanitize_filename,
@@ -32,8 +29,8 @@ use crate::{
         upload_streams::{StreamedBlob, TEXT_FIELD_CAP, drain, read_capped_text, stream_into_blob},
     },
     ui::{
-        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, clipboard_box, csrf_input,
-        form_errors, render_html_response, shared_file_card, trusted_html,
+        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, clipboard_box, form_errors,
+        render_html_response, shared_file_card, trusted_html,
     },
 };
 
@@ -73,43 +70,21 @@ struct DirectUpload {
     saw_shared_file_param: bool,
 }
 
-/// `POST /uploads`: streams the `file` field straight into Active Storage.
-///
-/// Browser forms send `multipart/form-data` without `X-CSRF-Token`, so `SessionCsrfLayer` defers
-/// verification to here: the `authenticity_token` field must be verified before any other field
-/// (in particular the file body) is read.
+/// `POST /uploads`: streams the `file` field straight to disk storage (cross-origin CSRF
+/// is enforced upfront by Topcoat's built-in `OriginPolicy`).
 #[route(POST "/uploads")]
 pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatResult<Response> {
+    let user_id = require_user(cx).await?.user.id;
     let Some(mut multipart) = multipart else {
-        let _auth = require_user(cx).await?;
         return Ok(bad_request());
     };
 
     let mut upload = DirectUpload::default();
     let state = context::<AppState>(cx);
-    let mut authed: Option<i64> = None;
 
     let outcome: TopcoatResult<()> = async {
         while let Some(mut field) = multipart.next_field().await? {
             let name = field.name().unwrap_or_default().to_owned();
-
-            if !is_csrf_verified(cx) {
-                if name != "authenticity_token" {
-                    return Err(CsrfRejected.into());
-                }
-                let token = read_capped_text(&mut field, TEXT_FIELD_CAP)
-                    .await
-                    .map_err(internal_error)?;
-                if !verify_csrf_token(cx, &token) {
-                    return Err(CsrfRejected.into());
-                }
-                continue;
-            }
-
-            if authed.is_none() {
-                authed = Some(require_user(cx).await?.user.id);
-            }
-
             match name.as_str() {
                 "file" => {
                     let filename = field.file_name().unwrap_or_default().to_owned();
@@ -165,19 +140,8 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
         if let Some((key, _)) = upload.blob.take() {
             let _ = state.storage_disk.unlink(&key).await;
         }
-        if err.is::<CsrfRejected>() {
-            return Ok(invalid_csrf_response());
-        }
         return Err(err);
     }
-
-    if !is_csrf_verified(cx) {
-        return Ok(invalid_csrf_response());
-    }
-    let user_id = match authed {
-        Some(id) => id,
-        None => require_user(cx).await?.user.id,
-    };
 
     if !upload.saw_shared_file_param {
         if let Some((key, _)) = upload.blob.take() {
@@ -265,17 +229,6 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
     }
 }
 
-#[derive(Debug)]
-struct CsrfRejected;
-
-impl std::fmt::Display for CsrfRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid authenticity token")
-    }
-}
-
-impl std::error::Error for CsrfRejected {}
-
 /// Sniffs the stored blob's MIME type, sanitizes the filename, and inserts the `SharedFile`.
 /// Removes the blob from disk when validation or the insert fails.
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +292,7 @@ pub async fn uploads_show(cx: &Cx) -> TopcoatResult<Response> {
     .await
 }
 
-#[route(DELETE "/uploads/{upload_id}")]
+#[route([POST, DELETE] "/uploads/{upload_id}")]
 pub async fn uploads_destroy(cx: &Cx) -> TopcoatResult<Response> {
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
@@ -520,8 +473,6 @@ async fn dashboard_view(
                     accept-charset="UTF-8"
                     method="post"
                 >
-                    csrf_input()
-
                     <div
                         class="border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-xl p-8 text-center transition-colors"
                         data-upload-target="dropzone"

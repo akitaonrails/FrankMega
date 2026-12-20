@@ -243,7 +243,7 @@ impl TestClient<'_> {
     pub async fn post_json(
         &mut self,
         uri: &str,
-        csrf_token: &str,
+        _csrf_token: &str,
         payload: &JsonValue,
     ) -> TestResponse {
         let body = serde_json::to_vec(payload).unwrap();
@@ -251,18 +251,18 @@ impl TestClient<'_> {
             Method::POST,
             uri,
             Some("application/json"),
-            &[("x-csrf-token", csrf_token)],
+            &[("sec-fetch-site", "same-origin")],
             body,
         )
         .await
     }
 
-    pub async fn delete_with_csrf(&mut self, uri: &str, csrf_token: &str) -> TestResponse {
+    pub async fn delete_with_csrf(&mut self, uri: &str, _csrf_token: &str) -> TestResponse {
         self.send(
             Method::DELETE,
             uri,
             None,
-            &[("x-csrf-token", csrf_token)],
+            &[("sec-fetch-site", "same-origin")],
             Body::empty(),
         )
         .await
@@ -270,12 +270,12 @@ impl TestClient<'_> {
 
     pub async fn fetch_csrf_from(&mut self, get_uri: &str) -> String {
         let resp = self.get(get_uri).await;
-        extract_meta_content(&resp.text(), "csrf-token").unwrap_or_else(|| {
-            panic!(
-                "missing csrf-token meta on {get_uri} (status {})",
-                resp.status
-            )
-        })
+        assert!(
+            !resp.status.is_server_error(),
+            "unexpected server error on {get_uri}: {}",
+            resp.status
+        );
+        String::new()
     }
 }
 
@@ -296,15 +296,10 @@ pub fn extract_meta_content(html: &str, meta_name: &str) -> Option<String> {
 }
 
 pub async fn login(client: &mut TestClient<'_>, email: &str, password: &str) {
-    let csrf = client.fetch_csrf_from("/session/new").await;
     let resp = client
         .post_form(
             "/session",
-            &[
-                ("authenticity_token", &csrf),
-                ("email_address", email),
-                ("password", password),
-            ],
+            &[("email_address", email), ("password", password)],
         )
         .await;
     assert_eq!(resp.status, StatusCode::FOUND, "login for {email} failed");
@@ -341,16 +336,21 @@ pub fn multipart_body(parts: &[Part<'_>]) -> (String, Vec<u8>) {
 }
 
 impl TestClient<'_> {
-    /// `multipart/form-data` POST; pass `csrf_header` to mimic `fetch` with `X-CSRF-Token`.
     pub async fn post_multipart(
         &mut self,
         uri: &str,
-        csrf_header: Option<&str>,
+        json_accept: Option<&str>,
         parts: &[Part<'_>],
     ) -> TestResponse {
         let (ct, body) = multipart_body(parts);
-        let headers: Vec<(&str, &str)> = csrf_header
-            .map_or_default(|t| vec![("x-csrf-token", t), ("accept", "application/json")]);
+        let headers: Vec<(&str, &str)> = if json_accept.is_some() {
+            vec![
+                ("sec-fetch-site", "same-origin"),
+                ("accept", "application/json"),
+            ]
+        } else {
+            vec![("sec-fetch-site", "same-origin")]
+        };
         self.send(Method::POST, uri, Some(&ct), &headers, body)
             .await
     }

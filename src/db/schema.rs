@@ -27,12 +27,14 @@ pub const SCHEMA_DDL: &[&str] = &[
         "created_at" datetime(6) NOT NULL,
         "expires_at" datetime(6) NOT NULL,
         "ip_address" varchar,
+        "token_hash" varchar NOT NULL DEFAULT '',
         "updated_at" datetime(6) NOT NULL,
         "user_agent" varchar,
         "user_id" integer NOT NULL,
         FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
     )"#,
     r#"CREATE INDEX IF NOT EXISTS "index_sessions_on_expires_at" ON "sessions" ("expires_at")"#,
+    r#"CREATE INDEX IF NOT EXISTS "index_sessions_on_token_hash" ON "sessions" ("token_hash")"#,
     r#"CREATE INDEX IF NOT EXISTS "index_sessions_on_user_id" ON "sessions" ("user_id")"#,
     r#"CREATE TABLE IF NOT EXISTS "webauthn_credentials" (
         "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -105,6 +107,10 @@ pub const SCHEMA_DDL: &[&str] = &[
 /// Idempotently bootstraps the 7-table SQLite schema, migrates any legacy Rails `active_storage_*`
 /// blob keys onto `shared_files.storage_key` if upgrading an older database, and seeds the 33 MIME types.
 pub async fn bootstrap_schema_and_seeds(pool: &SqlitePool, _env_name: &str) -> AppResult<()> {
+    // Add new columns onto pre-existing legacy tables BEFORE `SCHEMA_DDL` creates indexes on them
+    // (otherwise SQLite `DQS_DDL` treats a double-quoted missing column in `CREATE INDEX` as a string literal).
+    upgrade_existing_table_columns(pool).await?;
+
     for ddl in SCHEMA_DDL {
         sqlx::query(sqlx::AssertSqlSafe(*ddl)).execute(pool).await?;
     }
@@ -114,20 +120,51 @@ pub async fn bootstrap_schema_and_seeds(pool: &SqlitePool, _env_name: &str) -> A
     Ok(())
 }
 
-async fn migrate_legacy_active_storage_if_present(pool: &SqlitePool) -> AppResult<()> {
-    let has_storage_key: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM pragma_table_info('shared_files') WHERE name = 'storage_key'",
+async fn upgrade_existing_table_columns(pool: &SqlitePool) -> AppResult<()> {
+    let sessions_exists: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+            .fetch_optional(pool)
+            .await?;
+    if sessions_exists.is_some() {
+        let has_token_hash: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'token_hash'")
+                .fetch_optional(pool)
+                .await?;
+        if has_token_hash.is_none() {
+            sqlx::query(
+                r#"ALTER TABLE "sessions" ADD COLUMN "token_hash" varchar NOT NULL DEFAULT ''"#,
+            )
+            .execute(pool)
+            .await?;
+            sqlx::query(r#"DELETE FROM "sessions" WHERE "token_hash" = ''"#)
+                .execute(pool)
+                .await?;
+        }
+    }
+
+    let files_exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shared_files'",
     )
     .fetch_optional(pool)
     .await?;
-    if has_storage_key.is_none() {
-        sqlx::query(
-            r#"ALTER TABLE "shared_files" ADD COLUMN "storage_key" varchar NOT NULL DEFAULT ''"#,
+    if files_exists.is_some() {
+        let has_storage_key: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM pragma_table_info('shared_files') WHERE name = 'storage_key'",
         )
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
+        if has_storage_key.is_none() {
+            sqlx::query(
+                r#"ALTER TABLE "shared_files" ADD COLUMN "storage_key" varchar NOT NULL DEFAULT ''"#,
+            )
+            .execute(pool)
+            .await?;
+        }
     }
+    Ok(())
+}
 
+async fn migrate_legacy_active_storage_if_present(pool: &SqlitePool) -> AppResult<()> {
     let has_legacy_blobs: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'active_storage_blobs'",
     )

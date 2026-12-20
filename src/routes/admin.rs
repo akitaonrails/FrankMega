@@ -27,8 +27,8 @@ use crate::{
     },
     routes::{bad_request, internal_error, record_not_found},
     ui::{
-        INPUT_CLASS, LABEL_CLASS, StatusBadgeKind, app_shell, clipboard_box, csrf_input,
-        flash_banners, form_errors, method_override_input, render_html_response, status_badge,
+        INPUT_CLASS, LABEL_CLASS, StatusBadgeKind, app_shell, clipboard_box, flash_banners,
+        form_errors, render_html_response, status_badge,
     },
 };
 
@@ -214,7 +214,7 @@ fn ruby_to_f(raw: &str) -> f64 {
     s[..end].parse().unwrap_or(0.0)
 }
 
-#[route([PATCH, PUT] "/admin/users/{admin_id}")]
+#[route([POST, PATCH, PUT] "/admin/users/{admin_id}")]
 pub async fn admin_users_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     require_admin(cx).await?;
     let Some(user) = find_user(cx).await? else {
@@ -294,8 +294,17 @@ pub async fn admin_users_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Respons
     render_user_edit(cx, StatusCode::UNPROCESSABLE_ENTITY, form, errors).await
 }
 
+#[route(POST "/admin/users/{admin_id}/delete")]
+pub async fn admin_users_destroy_post(cx: &Cx) -> TopcoatResult<Response> {
+    destroy_admin_user_handler(cx).await
+}
+
 #[route(DELETE "/admin/users/{admin_id}")]
 pub async fn admin_users_destroy(cx: &Cx) -> TopcoatResult<Response> {
+    destroy_admin_user_handler(cx).await
+}
+
+async fn destroy_admin_user_handler(cx: &Cx) -> TopcoatResult<Response> {
     require_admin(cx).await?;
     let Some(user) = find_user(cx).await? else {
         return Ok(record_not_found());
@@ -440,7 +449,7 @@ pub async fn admin_invitations_create(cx: &Cx, form: UrlForm) -> TopcoatResult<R
     Ok(found_redirect("/admin/invitations"))
 }
 
-#[route(DELETE "/admin/invitations/{admin_id}")]
+#[route([POST, DELETE] "/admin/invitations/{admin_id}")]
 pub async fn admin_invitations_destroy(cx: &Cx) -> TopcoatResult<Response> {
     require_admin(cx).await?;
     let Some(id) = parse_id(admin_id(cx)) else {
@@ -501,7 +510,7 @@ pub async fn admin_shared_files_show(cx: &Cx) -> TopcoatResult<Response> {
     .await
 }
 
-#[route(DELETE "/admin/shared_files/{admin_id}")]
+#[route([POST, DELETE] "/admin/shared_files/{admin_id}")]
 pub async fn admin_shared_files_destroy(cx: &Cx) -> TopcoatResult<Response> {
     require_admin(cx).await?;
     let Some(file) = find_shared_file(cx).await? else {
@@ -617,7 +626,7 @@ pub async fn admin_mime_types_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Re
     render_mime_type_new(cx, StatusCode::UNPROCESSABLE_ENTITY, form, vec![error]).await
 }
 
-#[route(DELETE "/admin/allowed_mime_types/{admin_id}")]
+#[route([POST, DELETE] "/admin/allowed_mime_types/{admin_id}")]
 pub async fn admin_mime_types_destroy(cx: &Cx) -> TopcoatResult<Response> {
     require_admin(cx).await?;
     let Some(id) = parse_id(admin_id(cx)) else {
@@ -682,16 +691,12 @@ async fn button_to(
     #[default] method: Option<&'static str>,
     #[default] confirm: Option<String>,
 ) -> TopcoatResult<impl View> {
-    let _ = cx;
+    let _ = (cx, method);
     Ok(view! {
         <form class="button_to" method="post" action=(action)>
-            if let Some(m) = method {
-                method_override_input(method: m)
-            }
             <button class=(class) data-turbo-confirm=(confirm) type="submit">
                 (label)
             </button>
-            csrf_input()
         </form>
     })
 }
@@ -964,8 +969,6 @@ async fn user_edit_view(
                     accept-charset="UTF-8"
                     method="post"
                 >
-                    method_override_input(method: "patch")
-                    csrf_input()
                     <div>
                         <label class=(LABEL_CLASS) for="user_email_address">
                             "Email address"
@@ -1165,7 +1168,6 @@ async fn invitation_new_view(cx: &Cx) -> TopcoatResult<impl View> {
                     accept-charset="UTF-8"
                     method="post"
                 >
-                    csrf_input()
                     <div>
                         <label class=(LABEL_CLASS) for="invitation_expires_at">
                             (t!(admin_invitations_new_expires_at))
@@ -1495,7 +1497,6 @@ async fn mime_type_new_view(
                     accept-charset="UTF-8"
                     method="post"
                 >
-                    csrf_input()
                     <div>
                         <label class=(LABEL_CLASS) for="allowed_mime_type_mime_type">
                             "Mime type"

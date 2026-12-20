@@ -9,7 +9,7 @@ use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use moka::sync::Cache;
 use sha2::{Digest, Sha256};
 use topcoat::{
-    context::{Cx, context, try_context},
+    context::{Cx, context},
     router::{
         Body, Layer, LayerFuture, Method, Next, Path, StatusCode, body_limit,
         header::{CONTENT_TYPE, HeaderValue},
@@ -22,10 +22,7 @@ use topcoat::{
 use crate::{
     AppState,
     db::{bans, timestamp::SqliteTimestamp, users::normalize_email},
-    middleware::{
-        host_and_ssl::request_meta,
-        session_csrf::{VerifiedMethodOverride, is_urlencoded_content_type, parse_method_override},
-    },
+    middleware::host_and_ssl::request_meta,
 };
 
 const BAN_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -248,11 +245,6 @@ impl Layer for RateLimitLayer {
 
     fn handle<'a>(&'a self, cx: &'a Cx, mut body: Body, next: Next<'a>) -> LayerFuture<'a> {
         Box::pin(async move {
-            // Skip re-counting when `_method` override internally redispatches the same request.
-            if try_context::<VerifiedMethodOverride>(cx).is_some() {
-                return next.run(cx, body).await;
-            }
-
             let state = context::<AppState>(cx);
             let client_ip = request_meta(cx).client_ip.clone();
 
@@ -271,21 +263,21 @@ impl Layer for RateLimitLayer {
             let one_min = Duration::from_secs(60);
             let five_min = Duration::from_secs(300);
 
-            // Peek URL-encoded form body on `POST /session` (and `/two_factor_session`) to extract
-            // `email_address` and detect `_method=delete` logouts without consuming `Body`!
+            // Peek URL-encoded form body on `POST /session` to extract `email_address` without consuming `Body`.
             let mut login_email: Option<String> = None;
-            let mut effective_method = req_method.clone();
+            let is_urlencoded = content_type(cx).is_some_and(|raw| {
+                raw.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            });
 
-            if req_method == Method::POST
-                && (req_path == "/session" || req_path == "/two_factor_session")
-                && is_urlencoded_content_type(content_type(cx))
-            {
+            if req_method == Method::POST && req_path == "/session" && is_urlencoded {
                 let limit = body_limit(cx).min(LOGIN_FORM_PEEK_LIMIT);
                 if let Ok(bytes) = to_bytes(body, limit).await {
                     for (k, v) in url::form_urlencoded::parse(&bytes) {
-                        if k == "_method" {
-                            effective_method = parse_method_override(&v).unwrap_or(Method::POST);
-                        } else if k == "email_address" && req_path == "/session" {
+                        if k == "email_address" {
                             let norm = normalize_email(&v);
                             login_email = (!norm.is_empty()).then_some(norm);
                         }
@@ -299,7 +291,7 @@ impl Layer for RateLimitLayer {
             let rl = &state.rate_limiter;
 
             // Throttle 1 & 2: `logins/ip` & `logins/email` (`POST /session`: 5 / 1m)
-            if req_path == "/session" && effective_method == Method::POST {
+            if req_path == "/session" && req_method == Method::POST {
                 if !rl.check_bucket(
                     &format!("rack:logins/ip:{client_ip}"),
                     5_u32.saturating_mul(mult),
@@ -320,7 +312,7 @@ impl Layer for RateLimitLayer {
 
             // Throttle 3: `2fa/ip` (`POST /two_factor_session`: 5 / 1m)
             if req_path == "/two_factor_session"
-                && effective_method == Method::POST
+                && req_method == Method::POST
                 && !rl.check_bucket(
                     &format!("rack:2fa/ip:{client_ip}"),
                     5_u32.saturating_mul(mult),
@@ -332,7 +324,7 @@ impl Layer for RateLimitLayer {
 
             // Throttle 4: `webauthn/ip` (`POST /webauthn/session`: 5 / 1m)
             if req_path == "/webauthn/session"
-                && effective_method == Method::POST
+                && req_method == Method::POST
                 && !rl.check_bucket(
                     &format!("rack:webauthn/ip:{client_ip}"),
                     5_u32.saturating_mul(mult),
@@ -344,7 +336,7 @@ impl Layer for RateLimitLayer {
 
             // Throttle 5: `password_resets/ip` (`POST /passwords`: 5 / 1m)
             if req_path == "/passwords"
-                && effective_method == Method::POST
+                && req_method == Method::POST
                 && !rl.check_bucket(
                     &format!("rack:password_resets/ip:{client_ip}"),
                     5_u32.saturating_mul(mult),
@@ -356,7 +348,7 @@ impl Layer for RateLimitLayer {
 
             // Throttle 6: `downloads_get/ip` (`GET|HEAD /d/*`: 60 / 1m)
             if req_path.starts_with("/d/")
-                && matches!(effective_method, Method::GET | Method::HEAD)
+                && matches!(req_method, Method::GET | Method::HEAD)
                 && !rl.check_bucket(
                     &format!("rack:downloads_get/ip:{client_ip}"),
                     60_u32.saturating_mul(mult),
@@ -368,7 +360,7 @@ impl Layer for RateLimitLayer {
 
             // Throttle 7: `downloads/ip` (`POST /d/*`: 30 / 1m)
             if req_path.starts_with("/d/")
-                && effective_method == Method::POST
+                && req_method == Method::POST
                 && !rl.check_bucket(
                     &format!("rack:downloads/ip:{client_ip}"),
                     30_u32.saturating_mul(mult),
@@ -380,7 +372,7 @@ impl Layer for RateLimitLayer {
 
             // Throttle 8: `registrations/ip` (`POST /register/*`: 5 / 1m)
             if req_path.starts_with("/register/")
-                && effective_method == Method::POST
+                && req_method == Method::POST
                 && !rl.check_bucket(
                     &format!("rack:registrations/ip:{client_ip}"),
                     5_u32.saturating_mul(mult),

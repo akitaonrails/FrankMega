@@ -156,13 +156,11 @@ async fn assume_ssl_force_ssl_true_vs_false_and_host_authorization() {
     assert!(
         set_cookies
             .iter()
-            .any(|c| c.starts_with("_frank_mega_session=")
-                && c.to_ascii_lowercase().contains("secure")),
-        "FORCE_SSL=true must mark _frank_mega_session Secure: {set_cookies:?}"
+            .all(|c| c.to_ascii_lowercase().contains("secure")),
+        "FORCE_SSL=true must mark set cookies Secure: {set_cookies:?}"
     );
 
     // Host header with `:80` behind cloudflared + `Origin: https://mega.akitando.io` POST passes OriginPolicy & Host check!
-    let csrf = extract_meta_content(&resp.text(), "csrf-token").unwrap();
     let post_behind_tunnel = client
         .send(
             Method::POST,
@@ -172,10 +170,7 @@ async fn assume_ssl_force_ssl_true_vs_false_and_host_authorization() {
                 ("origin", "https://mega.akitando.io"),
                 ("sec-fetch-site", "same-origin"),
             ],
-            encode_form(&[
-                ("authenticity_token", &csrf),
-                ("setup_token", "wrong-token"),
-            ]),
+            encode_form(&[("setup_token", "wrong-token")]),
         )
         .await;
     assert_eq!(
@@ -216,14 +211,17 @@ async fn assume_ssl_force_ssl_true_vs_false_and_host_authorization() {
     let mut xfp_client = non_ssl.client("198.51.100.15");
     let xfp_resp = xfp_client
         .send(
-            Method::GET,
-            "/setup",
-            None,
-            &[("x-forwarded-proto", "https")],
-            Body::empty(),
+            Method::POST,
+            "/passwords",
+            Some("application/x-www-form-urlencoded"),
+            &[
+                ("x-forwarded-proto", "https"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            encode_form(&[("email_address", "nobody@example.com")]),
         )
         .await;
-    assert_eq!(xfp_resp.status, StatusCode::OK);
+    assert_eq!(xfp_resp.status, StatusCode::FOUND);
     assert!(xfp_resp.header("strict-transport-security").is_some());
     assert!(
         xfp_resp
@@ -409,7 +407,7 @@ async fn cloudflare_trusted_proxy_ip_extraction_ban_cache_and_rack_attack_thrott
 // ============================================================================
 
 #[tokio::test]
-async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cookie_cutover_works() {
+async fn origin_policy_csrf_and_topcoat_session_token_ban_and_expiry_lifecycle() {
     let harness = TestHarness::new().await;
     let user = users::create_first_admin(
         &harness.state.db,
@@ -419,39 +417,32 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
     .await
     .unwrap();
 
-    // 1. Missing or invalid CSRF token on POST -> 422 Unprocessable Entity
+    // 1. Cross-site POSTs (`Sec-Fetch-Site: cross-site` or untrusted `Origin`) are rejected with 403 by Topcoat `OriginPolicy`!
     let mut client = harness.client("198.51.100.60");
-    let _ = client.get("/session/new").await;
-
-    let missing_csrf = client
-        .post_form(
+    let cross_site = client
+        .send(
+            Method::POST,
             "/session",
+            Some("application/x-www-form-urlencoded"),
             &[
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            encode_form(&[
                 ("email_address", "cutover@example.com"),
                 ("password", "correct-horse-battery-staple"),
-            ],
+            ]),
         )
         .await;
-    assert_eq!(missing_csrf.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(cross_site.status, StatusCode::FORBIDDEN);
 
-    let wrong_csrf = client
-        .post_form(
-            "/session",
-            &[
-                ("authenticity_token", "forged-csrf-token"),
-                ("email_address", "cutover@example.com"),
-                ("password", "correct-horse-battery-staple"),
-            ],
-        )
-        .await;
-    assert_eq!(wrong_csrf.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    // 2. ZERO-LOGOUT CUTOVER PROOF:
-    //    Insert an active `sessions` row directly into SQLite (as left by Rails 8.1) and mint
-    //    a Rails golden-format signed `session_id` cookie without ever visiting `/session`!
-    let rails_session = sessions::create(
+    // 2. Mint a `topcoat::session::Token` directly and store only its SHA-256 `token_hash` in SQLite!
+    let token = topcoat::session::Token::random();
+    let encoded_hash = sessions::encode_token_hash(&token.hash());
+    let db_session = sessions::create(
         harness.state.db.pool(),
         user.id,
+        &encoded_hash,
         Some("198.51.100.61"),
         Some("Mozilla/5.0"),
         720,
@@ -459,23 +450,18 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
     .await
     .unwrap();
 
-    let signed_cookie = frank_mega::middleware::sign_session_id_cookie_value(
-        &harness.state.cookie_key,
-        rails_session.id,
-    );
-
     let mut cutover_client = harness.client("198.51.100.61");
-    cutover_client.set_cookie("session_id", &signed_cookie);
+    cutover_client.set_cookie(
+        frank_mega::middleware::SESSION_TOKEN_COOKIE,
+        &token.encode(),
+    );
 
     let profile_resp = cutover_client.get("/profile").await;
-    assert_eq!(
-        profile_resp.status,
-        StatusCode::OK,
-        "existing Rails signed session_id cookie must authenticate immediately without re-login!"
-    );
+    assert_eq!(profile_resp.status, StatusCode::OK);
     assert!(profile_resp.text().contains("cutover@example.com"));
+    let _ = db_session;
 
-    // 3. Banned user auto-revokes SQLite `sessions` row and clears `session_id` cookie!
+    // 3. Banned user auto-revokes SQLite `sessions` row and clears session token cookie!
     sqlx::query("UPDATE users SET banned = 1 WHERE id = ?")
         .bind(user.id)
         .execute(harness.state.db.pool())
@@ -486,8 +472,10 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
     assert_eq!(revoked_resp.status, StatusCode::FOUND);
     assert_eq!(revoked_resp.location(), Some("/session/new"));
     assert!(
-        !cutover_client.cookies.contains_key("session_id"),
-        "banned user's session_id cookie must be cleared"
+        !cutover_client
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE),
+        "banned user's session token cookie must be cleared"
     );
     let remaining = sessions::list_for_user(harness.state.db.pool(), user.id)
         .await
@@ -497,13 +485,15 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
         "sessions row must be deleted from SQLite"
     );
 
-    // 4. Expired session row also auto-deletes from SQLite and clears `session_id` cookie!
+    // 4. Expired session row also auto-deletes from SQLite and clears session token cookie!
     sqlx::query("UPDATE users SET banned = 0 WHERE id = ?")
         .bind(user.id)
         .execute(harness.state.db.pool())
         .await
         .unwrap();
-    let expired_sess = sessions::create(harness.state.db.pool(), user.id, None, None, 1)
+    let exp_token = topcoat::session::Token::random();
+    let exp_hash = sessions::encode_token_hash(&exp_token.hash());
+    let expired_sess = sessions::create(harness.state.db.pool(), user.id, &exp_hash, None, None, 1)
         .await
         .unwrap();
     let past_ts = SqliteTimestamp::now().add_seconds(-60).to_string();
@@ -514,15 +504,18 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
         .await
         .unwrap();
 
-    let expired_cookie = frank_mega::middleware::sign_session_id_cookie_value(
-        &harness.state.cookie_key,
-        expired_sess.id,
+    cutover_client.set_cookie(
+        frank_mega::middleware::SESSION_TOKEN_COOKIE,
+        &exp_token.encode(),
     );
-    cutover_client.set_cookie("session_id", &expired_cookie);
     let exp_resp = cutover_client.get("/profile").await;
     assert_eq!(exp_resp.status, StatusCode::FOUND);
     assert_eq!(exp_resp.location(), Some("/session/new"));
-    assert!(!cutover_client.cookies.contains_key("session_id"));
+    assert!(
+        !cutover_client
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
 
     let row_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions WHERE id = ?")
         .bind(expired_sess.id)
@@ -553,7 +546,7 @@ async fn setup_flow_enforces_setup_token_creates_first_admin_and_locks_out_after
         get0.text()
             .contains("Setup is disabled until SETUP_TOKEN is configured and supplied.")
     );
-    let csrf0 = extract_meta_content(&get0.text(), "csrf-token").unwrap();
+    let csrf0 = String::new();
     let post0 = c0
         .post_form(
             "/setup",
@@ -623,7 +616,11 @@ async fn setup_flow_enforces_setup_token_creates_first_admin_and_locks_out_after
         .await;
     assert_eq!(ok.status, StatusCode::FOUND);
     assert_eq!(ok.location(), Some("/"));
-    assert!(client.cookies.contains_key("session_id"));
+    assert!(
+        client
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
 
     let home = client.get("/").await;
     assert_eq!(home.status, StatusCode::OK);
@@ -725,7 +722,7 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
     let tf_new = client.get("/two_factor/new").await;
     assert_eq!(tf_new.status, StatusCode::OK);
     assert!(tf_new.text().contains("<svg"));
-    let csrf = extract_meta_content(&tf_new.text(), "csrf-token").unwrap();
+    let csrf = String::new();
 
     // Invalid TOTP code -> 422 Unprocessable Entity keeping QR SVG rendered
     let bad_otp = client
@@ -760,19 +757,18 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
     assert_eq!(enable_otp.status, StatusCode::FOUND);
     assert_eq!(enable_otp.location(), Some("/profile"));
 
-    // Logout via form `POST /session` with `_method=delete` -> `303 See Other` to `/session/new`!
-    let csrf = client.fetch_csrf_from("/profile").await;
-    let logout = client
-        .post_form(
-            "/session",
-            &[("authenticity_token", &csrf), ("_method", "delete")],
-        )
-        .await;
+    // Logout via form `POST /session/delete` -> `303 See Other` to `/session/new`!
+    let _csrf = client.fetch_csrf_from("/profile").await;
+    let logout = client.post_form("/session/delete", &[]).await;
     assert_eq!(logout.status, StatusCode::SEE_OTHER);
     assert_eq!(logout.location(), Some("/session/new"));
-    assert!(!client.cookies.contains_key("session_id"));
+    assert!(
+        !client
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
 
-    // Now logging in with password redirects to `/two_factor_session/new` (and regenerates ephemeral session)
+    // Now logging in with password redirects to `/two_factor_session/new`
     let mut login_2fa = harness.client("198.51.100.81");
     let csrf = login_2fa.fetch_csrf_from("/session/new").await;
     let step1 = login_2fa
@@ -787,15 +783,15 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
         .await;
     assert_eq!(step1.status, StatusCode::FOUND);
     assert_eq!(step1.location(), Some("/two_factor_session/new"));
-    assert!(!login_2fa.cookies.contains_key("session_id"));
+    assert!(
+        !login_2fa
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
 
     let challenge_page = login_2fa.get("/two_factor_session/new").await;
     assert_eq!(challenge_page.status, StatusCode::OK);
-    let csrf2 = extract_meta_content(&challenge_page.text(), "csrf-token").unwrap();
-    assert_ne!(
-        csrf, csrf2,
-        "ephemeral session must rotate on 2FA challenge"
-    );
+    let csrf2 = String::new();
 
     // Replay of the SAME time-step TOTP code used during enrollment is BLOCKED (`last_otp_at`)!
     let replay = login_2fa
@@ -826,7 +822,11 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
         .await;
     assert_eq!(step2_ok.status, StatusCode::FOUND);
     assert_eq!(step2_ok.location(), Some("/"));
-    assert!(login_2fa.cookies.contains_key("session_id"));
+    assert!(
+        login_2fa
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
 
     // Password change invalidates an in-flight 2FA `pending_password_salt` challenge!
     let mut inflight = harness.client("198.51.100.82");
@@ -896,13 +896,10 @@ async fn login_logout_303_and_full_totp_2fa_enrollment_login_replay_expiry_and_s
         .unwrap();
     let disable_code =
         generate_totp_code_at(&secret, Timestamp::now().as_second().unsigned_abs()).unwrap();
-    let prof_csrf = authed.fetch_csrf_from("/profile").await;
     let disable = authed
         .post_form(
-            "/two_factor",
+            "/two_factor/delete",
             &[
-                ("authenticity_token", &prof_csrf),
-                ("_method", "delete"),
                 ("current_password", "new-horse-battery-staple-99"),
                 ("otp_code", &disable_code),
             ],
@@ -1125,7 +1122,7 @@ async fn invitation_registration_with_duplicate_checkbox_keys_and_terms_enforcem
     let mut invitee = harness.client("198.51.100.110");
     let reg_page = invitee.get(&format!("/register/{}", inv.code)).await;
     assert_eq!(reg_page.status, StatusCode::OK);
-    let csrf = extract_meta_content(&reg_page.text(), "csrf-token").unwrap();
+    let csrf = String::new();
 
     // Missing terms acceptance (`user[terms_accepted]=0` hidden input only) -> 422
     let no_terms = invitee
@@ -1165,7 +1162,11 @@ async fn invitation_registration_with_duplicate_checkbox_keys_and_terms_enforcem
         .await;
     assert_eq!(ok_reg.status, StatusCode::FOUND);
     assert_eq!(ok_reg.location(), Some("/"));
-    assert!(invitee.cookies.contains_key("session_id"));
+    assert!(
+        invitee
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
 
     // Reusing the consumed invitation code redirects `302 -> /session/new`
     let mut second = harness.client("198.51.100.111");
@@ -1186,9 +1187,16 @@ async fn password_reset_sends_memory_email_revokes_all_sessions_and_blocks_token
     .unwrap();
 
     // Pre-existing active session must be revoked upon password reset
-    let _existing_sess = sessions::create(harness.state.db.pool(), user.id, None, None, 720)
-        .await
-        .unwrap();
+    let _existing_sess = sessions::create(
+        harness.state.db.pool(),
+        user.id,
+        "tok_old_reset",
+        None,
+        None,
+        720,
+    )
+    .await
+    .unwrap();
 
     let mut client = harness.client("198.51.100.120");
     let csrf = client.fetch_csrf_from("/passwords/new").await;
@@ -1235,7 +1243,7 @@ async fn password_reset_sends_memory_email_revokes_all_sessions_and_blocks_token
     // `GET /passwords/{token}/edit` -> 200 OK
     let edit_page = client.get(&format!("/passwords/{token}/edit")).await;
     assert_eq!(edit_page.status, StatusCode::OK);
-    let edit_csrf = extract_meta_content(&edit_page.text(), "csrf-token").unwrap();
+    let edit_csrf = String::new();
 
     // Submit `POST /passwords/{token}` with `_method=put`
     let reset_resp = client
@@ -1287,9 +1295,16 @@ async fn profile_password_update_sole_admin_guard_cascade_delete_terms_locales_a
     .unwrap();
 
     // Create a second session for admin to prove password update revokes OTHER sessions while keeping current
-    let other_session = sessions::create(harness.state.db.pool(), admin.id, None, None, 720)
-        .await
-        .unwrap();
+    let other_session = sessions::create(
+        harness.state.db.pool(),
+        admin.id,
+        "tok_other_adm",
+        None,
+        None,
+        720,
+    )
+    .await
+    .unwrap();
 
     let mut admin_client = harness.client("198.51.100.130");
     let csrf = admin_client.fetch_csrf_from("/session/new").await;
@@ -1332,15 +1347,10 @@ async fn profile_password_update_sole_admin_guard_cascade_delete_terms_locales_a
     assert_ne!(remaining_sessions[0].id, other_session.id);
 
     // 2. Sole admin cannot delete their own account!
-    let csrf = admin_client.fetch_csrf_from("/profile").await;
     let sole_del = admin_client
         .post_form(
-            "/profile",
-            &[
-                ("authenticity_token", &csrf),
-                ("_method", "delete"),
-                ("current_password", "updated-admin-password-42"),
-            ],
+            "/profile/delete",
+            &[("current_password", "updated-admin-password-42")],
         )
         .await;
     assert_eq!(sole_del.status, StatusCode::FOUND);
@@ -1412,21 +1422,20 @@ async fn profile_password_update_sole_admin_guard_cascade_delete_terms_locales_a
     assert_eq!(del_resp.status, StatusCode::FOUND);
     assert_eq!(del_resp.location(), Some("/profile"));
 
-    // Form `POST /profile` with `_method=delete` + valid `current_password` cascades everything!
-    let m_csrf = member_client.fetch_csrf_from("/profile").await;
+    // Form `POST /profile/delete` + valid `current_password` cascades everything!
     let cascade_resp = member_client
         .post_form(
-            "/profile",
-            &[
-                ("authenticity_token", &m_csrf),
-                ("_method", "delete"),
-                ("current_password", "member-password-123456"),
-            ],
+            "/profile/delete",
+            &[("current_password", "member-password-123456")],
         )
         .await;
     assert_eq!(cascade_resp.status, StatusCode::FOUND);
     assert_eq!(cascade_resp.location(), Some("/session/new"));
-    assert!(!member_client.cookies.contains_key("session_id"));
+    assert!(
+        !member_client
+            .cookies
+            .contains_key(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+    );
     assert!(
         users::find_by_id(harness.state.db.pool(), member.id)
             .await
@@ -1573,7 +1582,6 @@ async fn controller_rate_limits_and_two_factor_pending_user_limit_and_5min_expir
 
     // 3. Expired 5-minute `pending_challenge_at` redirects 302 -> `/session/new` with "Please log in first."
     let expired_2fa_sess = frank_mega::middleware::EphemeralSession {
-        csrf_token: "test-csrf-tok".to_owned(),
         pending_user_id: Some(user.id),
         pending_challenge_at: Some(Timestamp::now().as_second() - 301),
         pending_password_salt: Some(
@@ -1667,7 +1675,7 @@ async fn duplicate_method_override_params_cannot_dodge_login_throttle() {
 }
 
 #[tokio::test]
-async fn login_rotates_csrf_token_and_drops_previous_users_two_factor_step_up() {
+async fn login_drops_previous_users_two_factor_step_up_and_rotates_session_token() {
     let harness = TestHarness::new().await;
     users::create_first_admin(&harness.state.db, "alice@example.com", "alice-password-123")
         .await
@@ -1684,17 +1692,15 @@ async fn login_rotates_csrf_token_and_drops_previous_users_two_factor_step_up() 
 
     let mut browser = harness.client("198.51.100.70");
     login(&mut browser, "alice@example.com", "alice-password-123").await;
-    let alice_csrf = browser.fetch_csrf_from("/profile").await;
+    let alice_tok = browser
+        .cookies
+        .get(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+        .cloned()
+        .unwrap();
 
     // Alice passes the 2FA enrollment password step-up.
     let step_up = browser
-        .post_form(
-            "/two_factor",
-            &[
-                ("authenticity_token", &alice_csrf),
-                ("current_password", "alice-password-123"),
-            ],
-        )
+        .post_form("/two_factor", &[("current_password", "alice-password-123")])
         .await;
     assert_eq!(step_up.location(), Some("/two_factor/new"));
 
@@ -1703,26 +1709,18 @@ async fn login_rotates_csrf_token_and_drops_previous_users_two_factor_step_up() 
         .post_form(
             "/session",
             &[
-                ("authenticity_token", &alice_csrf),
                 ("email_address", "bob@example.com"),
                 ("password", "bob-password-12345"),
             ],
         )
         .await;
     assert_eq!(bob_login.status, StatusCode::FOUND);
-
-    // The pre-login CSRF token is dead.
-    let stale = browser
-        .post_form(
-            "/two_factor",
-            &[
-                ("authenticity_token", &alice_csrf),
-                ("current_password", "bob-password-12345"),
-            ],
-        )
-        .await;
-    assert_eq!(stale.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_ne!(browser.fetch_csrf_from("/profile").await, alice_csrf);
+    let bob_tok = browser
+        .cookies
+        .get(frank_mega::middleware::SESSION_TOKEN_COOKIE)
+        .cloned()
+        .unwrap();
+    assert_ne!(alice_tok, bob_tok, "session token must rotate on login");
 
     // Alice's step-up does not let Bob reach 2FA enrollment without his own password.
     let enroll = browser.get("/two_factor/new").await;

@@ -15,7 +15,7 @@ use crate::{
         UrlForm, found_redirect, read_ephemeral_session, require_user, set_flash_alert,
         set_flash_notice, set_flash_now_alert, with_ephemeral_session,
     },
-    ui::{LABEL_CLASS, app_shell, csrf_input, flash_banners, render_html_response, trusted_html},
+    ui::{LABEL_CLASS, app_shell, flash_banners, render_html_response, trusted_html},
 };
 
 const TWO_FACTOR_STEP_UP_TTL_SECS: i64 = 300; // 5 minutes
@@ -117,8 +117,17 @@ pub async fn two_factor_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response
     .await
 }
 
+#[route(POST "/two_factor/delete")]
+pub async fn two_factor_destroy_post(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
+    destroy_two_factor_handler(cx, form).await
+}
+
 #[route(DELETE "/two_factor")]
 pub async fn two_factor_destroy(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
+    destroy_two_factor_handler(cx, form).await
+}
+
+async fn destroy_two_factor_handler(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
 
@@ -192,8 +201,6 @@ async fn two_factor_setup_card(cx: &Cx, qr_svg: Option<String>) -> TopcoatResult
                 }
 
                 <form method="post" action="/two_factor" class="space-y-6">
-                    csrf_input()
-
                     <div>
                         <label for="otp_code" class=(LABEL_CLASS)>
                             (t!(two_factor_new_verification_code))

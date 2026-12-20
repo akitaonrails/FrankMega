@@ -13,7 +13,7 @@ use topcoat::{
     view::{Child, Unescaped, View, ViewExt, component, view},
 };
 
-use crate::middleware::{csp_nonce, current_auth, session_csrf_token};
+use crate::middleware::{csp_nonce, current_auth};
 pub use components::*;
 
 pub const APP_JS: Asset = asset!("../frontend/js/app.js");
@@ -104,7 +104,6 @@ pub async fn app_shell(
 ) -> TopcoatResult<impl View> {
     let page_title = title.unwrap_or_else(|| "FrankMega".to_owned());
     let lang = locale(cx).id().to_string();
-    let csrf = session_csrf_token(cx);
     let nonce = csp_nonce(cx).to_owned();
     let auth = current_auth(cx);
     let is_authed = auth.is_some();
@@ -118,8 +117,6 @@ pub async fn app_shell(
                 <meta name="apple-mobile-web-app-capable" content="yes">
                 <meta name="application-name" content="FrankMega">
                 <meta name="mobile-web-app-capable" content="yes">
-                <meta name="csrf-param" content="authenticity_token">
-                <meta name="csrf-token" content=(csrf)>
                 <meta name="csp-nonce" content=(&nonce)>
 
                 <link rel="icon" href="/icon.png" type="image/png">

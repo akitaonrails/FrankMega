@@ -125,7 +125,7 @@ pub async fn webauthn_credentials_create(cx: &Cx, raw_bytes: Bytes) -> TopcoatRe
     }
 }
 
-#[route(DELETE "/webauthn/credentials/{cred_id}")]
+#[route([POST, DELETE] "/webauthn/credentials/{cred_id}")]
 pub async fn webauthn_credentials_destroy(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let auth = require_user(cx).await?;
     let id = *cred_id(cx)?;

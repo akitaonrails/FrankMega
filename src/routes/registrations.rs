@@ -15,8 +15,8 @@ use crate::{
     },
     routes::collect_email_and_password_errors,
     ui::{
-        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, csrf_input,
-        form_errors, render_html_response,
+        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, form_errors,
+        render_html_response,
     },
 };
 
@@ -167,8 +167,6 @@ async fn registration_card(
             form_errors(errors: errors)
 
             <form method="post" action=(action_url) class="space-y-6">
-                csrf_input()
-
                 <div>
                     <label for="user_email_address" class=(LABEL_CLASS)>
                         "Email address"

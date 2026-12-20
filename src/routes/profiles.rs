@@ -22,8 +22,8 @@ use crate::{
     },
     routes::collect_password_errors,
     ui::{
-        INPUT_CLASS, LABEL_CLASS, StatusBadgeKind, app_shell, csrf_input, flash_banners,
-        form_errors, method_override_input, render_html_response, status_badge,
+        INPUT_CLASS, LABEL_CLASS, StatusBadgeKind, app_shell, flash_banners, form_errors,
+        render_html_response, status_badge,
     },
 };
 
@@ -52,7 +52,7 @@ pub async fn profile_show(cx: &Cx) -> TopcoatResult<Response> {
     .await
 }
 
-#[route([PATCH, PUT] "/profile")]
+#[route([POST, PATCH, PUT] "/profile")]
 pub async fn profile_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
@@ -106,8 +106,17 @@ pub async fn profile_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     Ok(found_redirect("/profile"))
 }
 
+#[route(POST "/profile/delete")]
+pub async fn profile_destroy_post(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
+    destroy_profile_handler(cx, form).await
+}
+
 #[route(DELETE "/profile")]
 pub async fn profile_destroy(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
+    destroy_profile_handler(cx, form).await
+}
+
+async fn destroy_profile_handler(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
 
@@ -193,9 +202,6 @@ async fn profile_page_content(
                 form_errors(errors: errors)
 
                 <form method="post" action="/profile" class="space-y-4">
-                    method_override_input(method: "patch")
-                    csrf_input()
-
                     <div>
                         <label for="current_password" class=(LABEL_CLASS)>
                             (t!(profiles_show_current_password))
@@ -254,10 +260,7 @@ async fn profile_page_content(
                     <div class="flex items-center gap-3 mb-4">
                         status_badge(kind: StatusBadgeKind::Enabled, large: true)
                     </div>
-                    <form method="post" action="/two_factor" class="space-y-4">
-                        method_override_input(method: "delete")
-                        csrf_input()
-
+                    <form method="post" action="/two_factor/delete" class="space-y-4">
                         <div>
                             <label
                                 for="two_factor_disable_password"
@@ -304,7 +307,6 @@ async fn profile_page_content(
                         (t!(profiles_show_two_factor_description))
                     </p>
                     <form method="post" action="/two_factor" class="space-y-4">
-                        csrf_input()
                         <div>
                             <label for="two_factor_enable_password" class=(LABEL_CLASS)>
                                 (t!(profiles_show_current_password))
@@ -393,8 +395,6 @@ async fn profile_page_content(
                                     action=(delete_url)
                                     class="flex items-center gap-2"
                                 >
-                                    method_override_input(method: "delete")
-                                    csrf_input()
                                     <input
                                         type="password"
                                         name="current_password"
@@ -475,9 +475,7 @@ async fn profile_page_content(
                 <p class="text-sm text-gray-600 dark:text-gray-400 mb-4">
                     (t!(profiles_show_delete_account_warning))
                 </p>
-                <form method="post" action="/profile" class="space-y-4">
-                    method_override_input(method: "delete")
-                    csrf_input()
+                <form method="post" action="/profile/delete" class="space-y-4">
                     <div>
                         <label for="delete_account_password" class=(LABEL_CLASS)>
                             (t!(profiles_show_current_password))

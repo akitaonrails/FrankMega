@@ -7,7 +7,7 @@ use topcoat::{
 use crate::{
     db::{shared_files::SharedFileRow, timestamp::SqliteTimestamp},
     i18n::{format_human_size, t},
-    middleware::{current_flash, session_csrf_token},
+    middleware::current_flash,
 };
 
 pub const INPUT_CLASS: &str = "w-full px-4 py-3 rounded-lg border border-gray-300 dark:border-gray-600 dark:bg-gray-800 dark:text-white focus:ring-2 focus:ring-primary focus:border-transparent";
@@ -25,18 +25,6 @@ pub enum StatusBadgeKind {
     Banned,
     Pending,
     Used,
-}
-
-#[component]
-pub async fn csrf_input(cx: &Cx) -> TopcoatResult<impl View> {
-    let token = session_csrf_token(cx);
-    Ok(view! { <input type="hidden" name="authenticity_token" value=(token)> })
-}
-
-#[component]
-pub async fn method_override_input(cx: &Cx, method: &'static str) -> TopcoatResult<impl View> {
-    let _ = cx;
-    Ok(view! { <input type="hidden" name="_method" value=(method)> })
 }
 
 /// Top navigation bar matching `app/views/shared/_navbar.html.erb` 1:1.
@@ -139,9 +127,11 @@ pub async fn navbar(cx: &Cx, email: String, is_admin: bool) -> TopcoatResult<imp
                                 >
                                     (t!(shared_navbar_terms))
                                 </a>
-                                <form method="post" action="/session" class="w-full">
-                                    method_override_input(method: "delete")
-                                    csrf_input()
+                                <form
+                                    method="post"
+                                    action="/session/delete"
+                                    class="w-full"
+                                >
                                     <button
                                         type="submit"
                                         class="w-full text-left px-4 py-2 text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 cursor-pointer"
@@ -407,8 +397,6 @@ pub async fn shared_file_card(
                 </a>
 
                 <form method="post" action=(&upload_url)>
-                    method_override_input(method: "delete")
-                    csrf_input()
                     <button
                         type="submit"
                         class="text-red-500 hover:text-red-700"

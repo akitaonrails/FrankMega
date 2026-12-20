@@ -16,8 +16,8 @@ use crate::{
     i18n::{resolve_plain, t},
     middleware::{UrlForm, found_redirect, request_meta, set_flash_alert, set_flash_notice},
     ui::{
-        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, csrf_input,
-        flash_banners, method_override_input, render_html_response,
+        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, flash_banners,
+        render_html_response,
     },
 };
 
@@ -87,7 +87,7 @@ pub async fn passwords_edit(cx: &Cx) -> TopcoatResult<Response> {
     .await
 }
 
-#[route([PATCH, PUT] "/passwords/{token}")]
+#[route([POST, PATCH, PUT] "/passwords/{token}")]
 pub async fn passwords_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let state = context::<AppState>(cx);
     let raw_tok = token(cx).to_owned();
@@ -156,8 +156,6 @@ async fn forgot_password_card(cx: &Cx) -> TopcoatResult<impl View> {
             flash_banners(show_notice: false)
 
             <form method="post" action="/passwords" class="space-y-6">
-                csrf_input()
-
                 <div>
                     <label for="email_address" class=(LABEL_CLASS)>
                         "Email address"
@@ -200,9 +198,6 @@ async fn reset_password_card(cx: &Cx, token: String) -> TopcoatResult<impl View>
             flash_banners(show_notice: false)
 
             <form method="post" action=(action_url) class="space-y-6">
-                method_override_input(method: "put")
-                csrf_input()
-
                 <div>
                     <label for="password" class=(LABEL_CLASS)>
                         (t!(passwords_edit_new_password))

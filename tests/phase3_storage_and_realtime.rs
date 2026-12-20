@@ -83,46 +83,38 @@ fn uploaded_id(resp: &TestResponse) -> i64 {
 }
 
 #[tokio::test]
-async fn direct_upload_verifies_csrf_before_reading_file_bytes() {
+async fn direct_upload_verifies_origin_and_auth_before_storing_file_bytes() {
     let h = TestHarness::new().await;
     make_user(&h, "owner@example.com", "admin", None).await;
     let mut c = h.client("203.0.113.10");
     login(&mut c, "owner@example.com", PASSWORD).await;
-    let csrf = c.fetch_csrf_from("/uploads/new").await;
 
-    // File part before the token: rejected without storing anything.
+    // Cross-site multipart upload is rejected at the router front door by Topcoat `OriginPolicy` (403).
+    let (ct, body) = multipart_body(&[
+        ("file", Some("a.png"), PNG_1X1),
+        ("shared_file[max_downloads]", None, b"5"),
+    ]);
     let resp = c
-        .post_multipart(
+        .send(
+            Method::POST,
             "/uploads",
-            None,
+            Some(&ct),
             &[
-                ("file", Some("a.png"), PNG_1X1),
-                ("authenticity_token", None, csrf.as_bytes()),
-                ("shared_file[max_downloads]", None, b"5"),
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "cross-site"),
             ],
+            body,
         )
         .await;
-    assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(resp.text().contains("The change you wanted was rejected"));
-
-    // Wrong token.
-    let resp = direct_upload(&mut c, "forged-token", "a.png", PNG_1X1, "5").await;
-    assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
     assert!(
         blob_files(&h).is_empty(),
-        "no bytes may hit disk before CSRF passes"
+        "no bytes may hit disk on cross-site upload"
     );
 
-    // Multipart without a token at all, to a path other than /uploads, is rejected by the layer.
-    let resp = c
-        .post_multipart("/uploads/chunked/start", None, &[("filename", None, b"x")])
-        .await;
-    assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    // Valid token but logged out -> login redirect, nothing stored.
+    // Logged-out upload redirects to login before reading multipart file bytes.
     let mut anon = h.client("203.0.113.11");
-    let anon_csrf = anon.fetch_csrf_from("/session/new").await;
-    let resp = direct_upload(&mut anon, &anon_csrf, "a.png", PNG_1X1, "5").await;
+    let resp = direct_upload(&mut anon, "", "a.png", PNG_1X1, "5").await;
     assert_eq!(resp.status, StatusCode::FOUND);
     assert_eq!(resp.location(), Some("/session/new"));
     assert_eq!(blob_files(&h), [] as [std::path::PathBuf; 0]);
@@ -650,11 +642,20 @@ async fn downloads_show_file_preview_claims_and_expiry() {
     let page = fresh.get(&format!("/d/{}", pdf.download_hash)).await.text();
     assert!(page.contains("max-w-md") && !page.contains("/preview"));
 
-    // CSRF still required for the download POST.
+    // Cross-site download POST is blocked by Topcoat `OriginPolicy` (403) so external pages cannot burn download quota.
     let resp = fresh
-        .post_form(&format!("/d/{}/file", pdf.download_hash), &[])
+        .send(
+            Method::POST,
+            &format!("/d/{}/file", pdf.download_hash),
+            Some("application/x-www-form-urlencoded"),
+            &[
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            Body::empty(),
+        )
         .await;
-    assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.status, StatusCode::FORBIDDEN);
 
     // Banned owner -> 410 everywhere.
     users::ban_user(&h.state.db, owner).await.ok();

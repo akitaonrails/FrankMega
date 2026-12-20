@@ -2,10 +2,6 @@
 // Preserves 100% of Rails Stimulus data-controller, data-*-target, data-*-value,
 // data-action, and data-turbo-confirm DOM contracts under strict nonce-based CSP (no unsafe-eval).
 
-function getCsrfToken() {
-  return document.querySelector("meta[name='csrf-token']")?.content || "";
-}
-
 // ============================================================================
 // 1. `[data-turbo-confirm]` Destructive Action Confirmation
 // ============================================================================
@@ -292,7 +288,6 @@ function bindUploadForm(form) {
       method: "POST",
       headers: {
         Accept: "application/json",
-        "X-CSRF-Token": getCsrfToken(),
       },
       credentials: "same-origin",
       body: data,
@@ -466,7 +461,6 @@ async function handleWebauthnRegister(button) {
     const response = await fetch("/webauthn/credentials/new", {
       headers: {
         Accept: "application/json",
-        "X-CSRF-Token": getCsrfToken(),
       },
       credentials: "same-origin",
     });
@@ -490,7 +484,6 @@ async function handleWebauthnRegister(button) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
-        "X-CSRF-Token": getCsrfToken(),
       },
       credentials: "same-origin",
       body: JSON.stringify({
@@ -530,7 +523,6 @@ async function handleWebauthnAuthenticate(button) {
       {
         headers: {
           Accept: "application/json",
-          "X-CSRF-Token": getCsrfToken(),
         },
         credentials: "same-origin",
       }
@@ -551,7 +543,6 @@ async function handleWebauthnAuthenticate(button) {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json",
-        "X-CSRF-Token": getCsrfToken(),
       },
       credentials: "same-origin",
       body: JSON.stringify({

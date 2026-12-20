@@ -23,6 +23,7 @@ topcoat = { version = "0.12.1", default-features = false, features = [
     "multipart",
     "router",
     "serve",
+    "session",
     "sse",
     "tailwind",
     "view",
@@ -67,7 +68,6 @@ governor = { version = "0.10", default-features = false, features = ["std", "das
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"
-indexmap = { version = "2", features = ["serde"] }
 url = "2"
 email_address = { version = "0.2", default-features = false }
 tempfile = "3"

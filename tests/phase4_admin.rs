@@ -89,7 +89,6 @@ async fn admin_users_index_show_edit_update() {
     );
 
     let edit = c.get(&format!("/admin/users/{member}/edit")).await.text();
-    assert!(edit.contains("name=\"_method\" value=\"patch\""));
     assert!(edit.contains("placeholder=\"5.0 (system default)\""));
 
     let uri = format!("/admin/users/{member}");

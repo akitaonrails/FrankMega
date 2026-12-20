@@ -14,8 +14,8 @@ use crate::{
     middleware::{UrlForm, found_redirect, require_user, set_flash_notice, start_new_session_for},
     routes::{collect_email_and_password_errors, plain_not_found},
     ui::{
-        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, csrf_input,
-        form_errors, render_html_response,
+        INPUT_CLASS, LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, form_errors,
+        render_html_response,
     },
 };
 
@@ -153,8 +153,6 @@ async fn setup_form_card(
             }
 
             <form method="post" action="/setup" class="space-y-6">
-                csrf_input()
-
                 <div>
                     <label for="setup_token" class=(LABEL_CLASS)>
                         (t!(setup_new_token))

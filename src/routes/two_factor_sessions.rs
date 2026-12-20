@@ -16,7 +16,7 @@ use crate::{
         set_flash_alert, set_flash_now_alert, start_new_session_for, with_ephemeral_session,
     },
     ui::{
-        LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, csrf_input, flash_banners,
+        LABEL_CLASS, PRIMARY_BTN_FULL_CLASS, app_shell, centered_card, flash_banners,
         render_html_response,
     },
 };
@@ -148,8 +148,6 @@ async fn two_factor_challenge_card(cx: &Cx) -> TopcoatResult<impl View> {
             flash_banners(show_notice: false)
 
             <form method="post" action="/two_factor_session" class="space-y-6">
-                csrf_input()
-
                 <div>
                     <label for="otp_code" class=(LABEL_CLASS)>
                         (t!(two_factor_sessions_new_label))

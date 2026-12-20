@@ -29,7 +29,7 @@ use crate::{
     jobs,
     middleware::{read_ephemeral_session, request_meta, with_ephemeral_session},
     routes::internal_error,
-    ui::{PRIMARY_BTN_FULL_CLASS, app_shell, csrf_input, render_html_response},
+    ui::{PRIMARY_BTN_FULL_CLASS, app_shell, render_html_response},
 };
 
 path_param!(hash);
@@ -127,9 +127,10 @@ pub async fn download_preview(cx: &Cx) -> TopcoatResult<Response> {
             return render_status_page(cx, StatusCode::GONE, StatusPage::Expired).await;
         }
         with_ephemeral_session(cx, |sess| {
-            while sess.preview_claims.len() >= PREVIEW_CLAIM_LIMIT {
-                sess.preview_claims.shift_remove_index(0);
-            }
+            evict_oldest_claims(
+                &mut sess.preview_claims,
+                PREVIEW_CLAIM_LIMIT.saturating_sub(1),
+            );
             sess.preview_claims
                 .insert(row.download_hash.clone(), now_secs);
         });
@@ -149,12 +150,23 @@ fn prune_preview_claims(cx: &Cx, now_secs: i64, download_hash: &str) -> bool {
     if needs_write {
         with_ephemeral_session(cx, |sess| {
             sess.preview_claims.retain(|_, at| *at > cutoff);
-            while sess.preview_claims.len() > PREVIEW_CLAIM_LIMIT {
-                sess.preview_claims.shift_remove_index(0);
-            }
+            evict_oldest_claims(&mut sess.preview_claims, PREVIEW_CLAIM_LIMIT);
         });
     }
     read_ephemeral_session(cx, |sess| sess.preview_claims.contains_key(download_hash))
+}
+
+fn evict_oldest_claims(claims: &mut std::collections::BTreeMap<String, i64>, cap: usize) {
+    while claims.len() > cap {
+        let Some(oldest) = claims
+            .iter()
+            .min_by_key(|(_, ts)| *ts)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        claims.remove(&oldest);
+    }
 }
 
 fn empty_plain(status: StatusCode) -> Response {
@@ -417,7 +429,6 @@ async fn download_show_view(cx: &Cx, file: SharedFileRow) -> TopcoatResult<impl 
                         <button class=(download_btn_cls) type="submit">
                             (t!(downloads_show_download))
                         </button>
-                        csrf_input()
                     </form>
 
                     <p class="mt-4 text-xs text-gray-400 dark:text-gray-500">

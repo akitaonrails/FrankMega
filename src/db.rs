@@ -227,9 +227,16 @@ mod tests {
         let _inv2 = invitations::create(db.pool(), user2.id, SqliteTimestamp::now().add_hours(24))
             .await
             .unwrap();
-        let _sess = sessions::create(db.pool(), user2.id, Some("127.0.0.1"), Some("TestUA"), 720)
-            .await
-            .unwrap();
+        let _sess = sessions::create(
+            db.pool(),
+            user2.id,
+            "tok_u2",
+            Some("127.0.0.1"),
+            Some("TestUA"),
+            720,
+        )
+        .await
+        .unwrap();
         let _cred =
             webauthn_credentials::create(db.pool(), user2.id, "ZXh0MTIz", "cHViMTIz", None, 0)
                 .await
@@ -393,12 +400,26 @@ mod tests {
         )
         .await
         .unwrap();
-        let s1 = sessions::create(db.pool(), member.id, Some("10.0.0.1"), Some("UA1"), 24)
-            .await
-            .unwrap();
-        let s2 = sessions::create(db.pool(), member.id, Some("10.0.0.2"), Some("UA2"), 24)
-            .await
-            .unwrap();
+        let s1 = sessions::create(
+            db.pool(),
+            member.id,
+            "tok_s1",
+            Some("10.0.0.1"),
+            Some("UA1"),
+            24,
+        )
+        .await
+        .unwrap();
+        let s2 = sessions::create(
+            db.pool(),
+            member.id,
+            "tok_s2",
+            Some("10.0.0.2"),
+            Some("UA2"),
+            24,
+        )
+        .await
+        .unwrap();
         assert!(
             sessions::authenticate_active_session(db.pool(), s1.id, now)
                 .await
@@ -818,7 +839,7 @@ mod tests {
             users::create_user_direct(db.pool(), "pw@example.com", "OldPass12345!", "user", None)
                 .await
                 .unwrap();
-        sessions::create(db.pool(), user.id, None, None, 24)
+        sessions::create(db.pool(), user.id, "tok_pw1", None, None, 24)
             .await
             .unwrap();
 
@@ -868,7 +889,7 @@ mod tests {
             crate::crypto::passwords::password_salt_tail_10(&reloaded.password_digest).unwrap();
         let new_digest = crate::crypto::passwords::hash_password("Final12345678!").unwrap();
         let now = SqliteTimestamp::now();
-        sessions::create(db.pool(), user.id, None, None, 24)
+        sessions::create(db.pool(), user.id, "tok_pw1", None, None, 24)
             .await
             .unwrap();
         assert!(
