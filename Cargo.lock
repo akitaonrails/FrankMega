@@ -1271,8 +1271,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "webauthn-rs",
- "webauthn-rs-core",
- "webauthn-rs-proto",
  "woothee",
 ]
 

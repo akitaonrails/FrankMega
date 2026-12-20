@@ -165,6 +165,25 @@ pub async fn update_sign_count(pool: &SqlitePool, id: i64, sign_count: i64) -> A
     Ok(res.rows_affected() == 1)
 }
 
+pub async fn update_passkey_and_sign_count(
+    pool: &SqlitePool,
+    id: i64,
+    passkey_json: &str,
+    sign_count: i64,
+) -> AppResult<bool> {
+    let now = SqliteTimestamp::now();
+    let res = sqlx::query(
+        r#"UPDATE "webauthn_credentials" SET "public_key" = ?, "sign_count" = ?, "updated_at" = ? WHERE "id" = ?"#,
+    )
+    .bind(passkey_json)
+    .bind(sign_count)
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 pub async fn delete_for_user(pool: &SqlitePool, id: i64, user_id: i64) -> AppResult<bool> {
     let res = sqlx::query(r#"DELETE FROM "webauthn_credentials" WHERE "id" = ? AND "user_id" = ?"#)
         .bind(id)

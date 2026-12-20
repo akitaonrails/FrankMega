@@ -45,13 +45,10 @@ jiff = { version = "1", features = ["serde"] }
 bcrypt = "0.19"
 totp-rs = { version = "6", features = ["otpauth", "gen_secret"] }
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
-webauthn-rs = { version = "0.6.3", features = [
-    "danger-credential-internals",
+webauthn-rs = { version = "0.6.3", default-features = false, features = [
+    "conditional-ui",
     "danger-allow-state-serialisation",
 ] }
-webauthn-rs-core = "0.6.3"
-webauthn-rs-proto = "0.6.3"
-serde_cbor_2 = "0.13"
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 sha2 = "0.11"
@@ -79,6 +76,7 @@ topcoat = { version = "0.12.1", default-features = false, features = ["tailwind"
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["ecdsa"] }
+serde_cbor_2 = "0.13"
 tempfile = "3"
 
 # `clippy::pedantic` is enforced. Allowed exceptions (application crate, not a library):

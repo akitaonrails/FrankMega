@@ -1981,7 +1981,7 @@ async fn webauthn_software_authenticator_registers_and_logs_in_end_to_end() {
     assert_eq!(stored.len(), 1);
     assert_eq!(
         stored[0].external_id,
-        base64::engine::general_purpose::STANDARD.encode(&authenticator.cred_id)
+        URL_SAFE_NO_PAD.encode(&authenticator.cred_id)
     );
     assert_eq!(stored[0].sign_count, 0);
 

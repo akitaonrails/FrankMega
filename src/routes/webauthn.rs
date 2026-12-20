@@ -229,10 +229,9 @@ pub async fn webauthn_session_create(cx: &Cx, raw_bytes: Bytes) -> TopcoatResult
         ));
     };
 
-    let Ok(new_sign_count) = state.webauthn.verify_assertion(
+    let Ok((updated_passkey_json, new_sign_count)) = state.webauthn.verify_assertion(
         &pkc,
         &auth_state_json,
-        &stored_cred.external_id,
         &stored_cred.public_key,
         stored_cred.sign_count,
     ) else {
@@ -242,9 +241,13 @@ pub async fn webauthn_session_create(cx: &Cx, raw_bytes: Bytes) -> TopcoatResult
         ));
     };
 
-    let _ =
-        webauthn_credentials::update_sign_count(state.db.pool(), stored_cred.id, new_sign_count)
-            .await;
+    let _ = webauthn_credentials::update_passkey_and_sign_count(
+        state.db.pool(),
+        stored_cred.id,
+        &updated_passkey_json,
+        new_sign_count,
+    )
+    .await;
 
     let Ok(Some(user)) = users::find_by_id(state.db.pool(), stored_cred.user_id).await else {
         return Ok(json_response(
