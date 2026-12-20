@@ -52,13 +52,12 @@ webauthn-rs = { version = "0.6.3", features = [
 webauthn-rs-core = "0.6.3"
 webauthn-rs-proto = "0.6.3"
 serde_cbor_2 = "0.13"
-aes-gcm = "0.11"
+fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
 pbkdf2 = { version = "0.13", features = ["hmac"] }
 hmac = "0.13"
 sha2 = "0.11"
 sha1 = "0.11"
 md-5 = "0.11"
-flate2 = "1.1"
 base64 = "0.23"
 subtle = "2.6"
 rand = "0.10"
