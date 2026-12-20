@@ -271,7 +271,6 @@ pub async fn chunked_complete(cx: &Cx) -> TopcoatResult<Response> {
         auth.user.id,
         &key,
         blob.byte_size,
-        &blob.checksum_md5_b64,
         &upload.metadata.filename,
         max_downloads,
         ttl_hours,

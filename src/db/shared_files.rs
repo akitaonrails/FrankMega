@@ -4,11 +4,7 @@ use sqlx::{FromRow, SqlitePool};
 
 use crate::{
     crypto::tokens::urlsafe_base64_24,
-    db::{
-        DbPool,
-        active_storage::{self, NewBlobParams},
-        timestamp::SqliteTimestamp,
-    },
+    db::{DbPool, timestamp::SqliteTimestamp},
     error::{AppError, AppResult},
     services::storage_disk,
 };
@@ -29,6 +25,7 @@ pub struct SharedFileRow {
     pub user_id: i64,
     pub download_hash: String,
     pub original_filename: String,
+    pub storage_key: String,
     pub content_type: String,
     pub file_size: i64,
     pub max_downloads: i64,
@@ -47,6 +44,7 @@ pub struct SharedFileWithOwner {
     pub owner_banned: bool,
     pub download_hash: String,
     pub original_filename: String,
+    pub storage_key: String,
     pub content_type: String,
     pub file_size: i64,
     pub max_downloads: i64,
@@ -65,6 +63,7 @@ impl SharedFileWithOwner {
             user_id: self.user_id,
             download_hash: self.download_hash.clone(),
             original_filename: self.original_filename.clone(),
+            storage_key: self.storage_key.clone(),
             content_type: self.content_type.clone(),
             file_size: self.file_size,
             max_downloads: self.max_downloads,
@@ -182,8 +181,6 @@ pub struct CreateSharedFileInput<'a> {
     pub max_downloads: NumericInput,
     pub ttl_hours: NumericInput,
     pub blob_key: &'a str,
-    pub blob_checksum: &'a str,
-    pub service_name: &'a str,
     pub default_disk_quota_bytes: u64,
     pub disk_quota_grace_bytes: u64,
     pub max_upload_size_bytes: u64,
@@ -404,32 +401,19 @@ pub async fn create_with_blob(
     let file_size_i64 = i64::try_from(input.file_size)
         .map_err(|_| AppError::Validation("File size overflow".to_owned()))?;
 
-    let blob_id = active_storage::insert_blob_in_tx(
-        tx.conn(),
-        &NewBlobParams {
-            key: input.blob_key,
-            filename: input.original_filename,
-            content_type: input.content_type,
-            service_name: input.service_name,
-            byte_size: file_size_i64,
-            checksum: input.blob_checksum,
-        },
-        now,
-    )
-    .await?;
-
     let download_hash = urlsafe_base64_24();
     let expires_at = now.add_hours(ttl_hours);
 
     let done = sqlx::query(
         r#"INSERT INTO "shared_files"
-           ("user_id", "download_hash", "original_filename", "content_type", "file_size",
+           ("user_id", "download_hash", "original_filename", "storage_key", "content_type", "file_size",
             "max_downloads", "download_count", "ttl_hours", "expires_at", "created_at", "updated_at")
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)"#,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)"#,
     )
     .bind(input.user_id)
     .bind(&download_hash)
     .bind(input.original_filename)
+    .bind(input.blob_key)
     .bind(input.content_type)
     .bind(file_size_i64)
     .bind(max_downloads)
@@ -441,11 +425,9 @@ pub async fn create_with_blob(
     .await?;
 
     let shared_file_id = done.last_insert_rowid();
-    active_storage::attach_blob_to_shared_file_in_tx(tx.conn(), shared_file_id, blob_id, now)
-        .await?;
 
     let created = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "content_type",
+        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
                   "file_size", "max_downloads", "download_count", "ttl_hours",
                   "expires_at", "created_at", "updated_at"
            FROM "shared_files" WHERE "id" = ?"#,
@@ -480,7 +462,7 @@ pub async fn increment_download(
 
 pub async fn find_by_id(pool: &SqlitePool, id: i64) -> AppResult<Option<SharedFileRow>> {
     let row = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "content_type",
+        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
                   "file_size", "max_downloads", "download_count", "ttl_hours",
                   "expires_at", "created_at", "updated_at"
            FROM "shared_files" WHERE "id" = ?"#,
@@ -497,7 +479,7 @@ pub async fn find_by_id_for_user(
     user_id: i64,
 ) -> AppResult<Option<SharedFileRow>> {
     let row = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "content_type",
+        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
                   "file_size", "max_downloads", "download_count", "ttl_hours",
                   "expires_at", "created_at", "updated_at"
            FROM "shared_files" WHERE "id" = ? AND "user_id" = ?"#,
@@ -517,7 +499,7 @@ pub async fn find_by_download_hash_with_owner(
         r#"SELECT sf."id", sf."user_id",
                   u."email_address" AS "owner_email",
                   u."banned" AS "owner_banned",
-                  sf."download_hash", sf."original_filename", sf."content_type",
+                  sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type",
                   sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours",
                   sf."expires_at", sf."created_at", sf."updated_at"
            FROM "shared_files" sf
@@ -538,7 +520,7 @@ pub async fn find_by_id_with_owner(
         r#"SELECT sf."id", sf."user_id",
                   u."email_address" AS "owner_email",
                   u."banned" AS "owner_banned",
-                  sf."download_hash", sf."original_filename", sf."content_type",
+                  sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type",
                   sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours",
                   sf."expires_at", sf."created_at", sf."updated_at"
            FROM "shared_files" sf
@@ -557,7 +539,7 @@ pub async fn list_active_for_user(
     now: SqliteTimestamp,
 ) -> AppResult<Vec<SharedFileRow>> {
     let rows = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "content_type",
+        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
                   "file_size", "max_downloads", "download_count", "ttl_hours",
                   "expires_at", "created_at", "updated_at"
            FROM "shared_files"
@@ -577,7 +559,7 @@ pub async fn list_inactive_for_user(
     now: SqliteTimestamp,
 ) -> AppResult<Vec<SharedFileRow>> {
     let rows = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "content_type",
+        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
                   "file_size", "max_downloads", "download_count", "ttl_hours",
                   "expires_at", "created_at", "updated_at"
            FROM "shared_files"
@@ -593,7 +575,7 @@ pub async fn list_inactive_for_user(
 
 pub async fn list_all_for_user(pool: &SqlitePool, user_id: i64) -> AppResult<Vec<SharedFileRow>> {
     let rows = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "content_type",
+        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
                   "file_size", "max_downloads", "download_count", "ttl_hours",
                   "expires_at", "created_at", "updated_at"
            FROM "shared_files"
@@ -611,7 +593,7 @@ pub async fn list_all_with_owner(pool: &SqlitePool) -> AppResult<Vec<SharedFileW
         r#"SELECT sf."id", sf."user_id",
                   u."email_address" AS "owner_email",
                   u."banned" AS "owner_banned",
-                  sf."download_hash", sf."original_filename", sf."content_type",
+                  sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type",
                   sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours",
                   sf."expires_at", sf."created_at", sf."updated_at"
            FROM "shared_files" sf
@@ -623,33 +605,37 @@ pub async fn list_all_with_owner(pool: &SqlitePool) -> AppResult<Vec<SharedFileW
     Ok(rows)
 }
 
-/// Purges Active Storage blob/attachment/variant rows and the `shared_files` row inside `BEGIN IMMEDIATE`,
-/// then unlinks the sharded file on disk if `storage_root` is supplied.
+/// Deletes the `shared_files` row inside `BEGIN IMMEDIATE` and unlinks the sharded file on disk.
 pub async fn purge_shared_file(
     db: &DbPool,
     shared_file_id: i64,
     storage_root: Option<&Path>,
 ) -> AppResult<Vec<String>> {
     let mut tx = db.begin_immediate().await?;
-    let keys =
-        active_storage::detach_and_delete_blobs_for_shared_file_in_tx(tx.conn(), shared_file_id)
+    let existing: Option<(String,)> =
+        sqlx::query_as(r#"SELECT "storage_key" FROM "shared_files" WHERE "id" = ?"#)
+            .bind(shared_file_id)
+            .fetch_optional(tx.conn())
             .await?;
+    let Some((storage_key,)) = existing else {
+        return Err(AppError::NotFound("shared_file not found".to_owned()));
+    };
 
-    let res = sqlx::query(r#"DELETE FROM "shared_files" WHERE "id" = ?"#)
+    sqlx::query(r#"DELETE FROM "shared_files" WHERE "id" = ?"#)
         .bind(shared_file_id)
         .execute(tx.conn())
         .await?;
-    if res.rows_affected() == 0 {
-        return Err(AppError::NotFound("shared_file not found".to_owned()));
-    }
 
     tx.commit().await?;
 
-    if let Some(root) = storage_root {
-        for key in &keys {
-            let _ = storage_disk::unlink_blob(root, key).await;
+    let keys = if storage_key.is_empty() {
+        Vec::new()
+    } else {
+        if let Some(root) = storage_root {
+            let _ = storage_disk::unlink_blob(root, &storage_key).await;
         }
-    }
+        vec![storage_key]
+    };
 
     Ok(keys)
 }

@@ -2,13 +2,11 @@
 
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use frank_mega::{
-    db::{active_storage, bans, sessions, shared_files, timestamp::SqliteTimestamp, users},
+    db::{bans, sessions, shared_files, timestamp::SqliteTimestamp, users},
     jobs,
 };
 use futures_util::StreamExt;
-use md5::{Digest, Md5};
 use topcoat::router::{Body, Method, StatusCode};
 
 mod common;
@@ -152,17 +150,9 @@ async fn direct_upload_happy_path_show_and_destroy() {
     assert_eq!(row.ttl_hours, 2);
     assert_eq!(row.file_size, i64::try_from(PNG_1X1.len()).unwrap());
 
-    let blob = active_storage::find_blob_for_shared_file(h.state.db.pool(), id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(blob.key.len(), 28);
-    let on_disk = std::fs::read(h.state.storage_disk.path_for(&blob.key).unwrap()).unwrap();
+    assert_eq!(row.storage_key.len(), 28);
+    let on_disk = std::fs::read(h.state.storage_disk.path_for(&row.storage_key).unwrap()).unwrap();
     assert_eq!(on_disk, PNG_1X1);
-    assert_eq!(
-        blob.checksum.as_deref(),
-        Some(STANDARD.encode(Md5::digest(PNG_1X1)).as_str())
-    );
 
     let show = c.get(&format!("/uploads/{id}")).await;
     assert_eq!(show.status, StatusCode::OK);
@@ -440,12 +430,18 @@ async fn chunked_upload_start_chunks_complete_and_error_paths() {
     assert_eq!(resp.status, StatusCode::CREATED, "{}", resp.text());
     let redirect = resp.json()["redirect_url"].as_str().unwrap().to_owned();
     let file_id: i64 = redirect.strip_prefix("/uploads/").unwrap().parse().unwrap();
-    let blob = active_storage::find_blob_for_shared_file(h.state.db.pool(), file_id)
+    let file_row = shared_files::find_by_id(h.state.db.pool(), file_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        std::fs::read(h.state.storage_disk.path_for(&blob.key).unwrap()).unwrap(),
+        std::fs::read(
+            h.state
+                .storage_disk
+                .path_for(&file_row.storage_key)
+                .unwrap()
+        )
+        .unwrap(),
         data
     );
     assert!(

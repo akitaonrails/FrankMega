@@ -10,7 +10,7 @@ use crate::{
         tokens::constant_time_eq,
         totp::verify_totp_with_drift,
     },
-    db::{DbPool, active_storage, invitations, timestamp::SqliteTimestamp},
+    db::{DbPool, invitations, timestamp::SqliteTimestamp},
     error::{AppError, AppResult},
     services::storage_disk,
 };
@@ -721,45 +721,16 @@ pub async fn delete_user_cascade(
         }
     }
 
-    let file_ids: Vec<(i64,)> =
-        sqlx::query_as(r#"SELECT "id" FROM "shared_files" WHERE "user_id" = ?"#)
-            .bind(user_id)
-            .fetch_all(tx.conn())
-            .await?;
+    let key_rows: Vec<(String,)> = sqlx::query_as(
+        r#"SELECT "storage_key" FROM "shared_files" WHERE "user_id" = ? AND "storage_key" != ''"#,
+    )
+    .bind(user_id)
+    .fetch_all(tx.conn())
+    .await?;
+    let blob_keys: Vec<String> = key_rows.into_iter().map(|(k,)| k).collect();
 
-    let mut blob_keys = Vec::new();
-    for (file_id,) in file_ids {
-        let keys =
-            active_storage::detach_and_delete_blobs_for_shared_file_in_tx(tx.conn(), file_id)
-                .await?;
-        blob_keys.extend(keys);
-    }
-
-    sqlx::query(r#"DELETE FROM "shared_files" WHERE "user_id" = ?"#)
-        .bind(user_id)
-        .execute(tx.conn())
-        .await?;
-
-    sqlx::query(r#"DELETE FROM "sessions" WHERE "user_id" = ?"#)
-        .bind(user_id)
-        .execute(tx.conn())
-        .await?;
-
-    sqlx::query(r#"DELETE FROM "webauthn_credentials" WHERE "user_id" = ?"#)
-        .bind(user_id)
-        .execute(tx.conn())
-        .await?;
-
-    sqlx::query(r#"UPDATE "invitations" SET "used_by_id" = NULL WHERE "used_by_id" = ?"#)
-        .bind(user_id)
-        .execute(tx.conn())
-        .await?;
-
-    sqlx::query(r#"DELETE FROM "invitations" WHERE "created_by_id" = ?"#)
-        .bind(user_id)
-        .execute(tx.conn())
-        .await?;
-
+    // Dependent `sessions`, `webauthn_credentials`, `shared_files`, and `invitations`
+    // are cleaned up automatically by SQLite `ON DELETE CASCADE` / `ON DELETE SET NULL`.
     sqlx::query(r#"DELETE FROM "users" WHERE "id" = ?"#)
         .bind(user_id)
         .execute(tx.conn())

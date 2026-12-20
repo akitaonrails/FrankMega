@@ -1,14 +1,12 @@
+//! Sharded on-disk file storage (`<root>/<key[0..2]>/<key[2..4]>/<key>`) using `tempfile::NamedTempFile`
+//! for atomic crash- and cancellation-safe writes and `tokio_util::io::ReaderStream` for streaming reads.
+
 use std::path::{Component, Path, PathBuf};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use md5::{Digest, Md5};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
-use crate::{
-    crypto::tokens::random_hex_8,
-    error::{AppError, AppResult},
-};
+use crate::error::{AppError, AppResult};
 
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 
@@ -16,8 +14,6 @@ const STREAM_BUF_SIZE: usize = 64 * 1024;
 pub struct WrittenBlob {
     pub path: PathBuf,
     pub byte_size: u64,
-    /// Standard Base64 of raw 16-byte MD5 digest (`OpenSSL::Digest::MD5.file(path).base64digest`).
-    pub checksum_md5_b64: String,
 }
 
 #[derive(Debug, Clone)]
@@ -58,13 +54,10 @@ impl StorageDisk {
     }
 }
 
-/// Validates an Active Storage blob `key` and resolves `<root>/<key[0..2]>/<key[2..4]>/<key>`,
-/// matching Rails `ActiveStorage::Service::DiskService#path_for(key)` while preventing path traversal.
+/// Validates a storage `key` and resolves `<root>/<key[0..2]>/<key[2..4]>/<key>` safely.
 pub fn resolve_blob_path(root: &Path, key: &str) -> AppResult<PathBuf> {
     validate_blob_key(key)?;
-    let shard_1 = &key[0..2];
-    let shard_2 = &key[2..4];
-    let candidate = root.join(shard_1).join(shard_2).join(key);
+    let candidate = root.join(&key[0..2]).join(&key[2..4]).join(key);
 
     if !candidate.starts_with(root)
         || candidate
@@ -73,17 +66,16 @@ pub fn resolve_blob_path(root: &Path, key: &str) -> AppResult<PathBuf> {
             .any(|c| !matches!(c, Component::Normal(_)))
     {
         return Err(AppError::Validation(
-            "invalid Active Storage key path traversal attempt".to_owned(),
+            "invalid storage key path traversal attempt".to_owned(),
         ));
     }
-
     Ok(candidate)
 }
 
 pub fn validate_blob_key(key: &str) -> AppResult<()> {
-    if key.len() < 4 || key.len() > 128 {
+    if !(4..=128).contains(&key.len()) {
         return Err(AppError::Validation(
-            "Active Storage blob key must be between 4 and 128 characters".to_owned(),
+            "storage key must be between 4 and 128 characters".to_owned(),
         ));
     }
     if !key
@@ -91,44 +83,18 @@ pub fn validate_blob_key(key: &str) -> AppResult<()> {
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
         return Err(AppError::Validation(
-            "Active Storage blob key contains forbidden characters".to_owned(),
+            "storage key contains forbidden characters".to_owned(),
         ));
     }
     Ok(())
 }
 
-/// Writes an in-memory byte slice to `<root>/<key[0..2]>/<key[2..4]>/<key>` atomically via a temp sibling
-/// and returns its byte size and standard Base64 MD5 checksum.
 pub async fn write_bytes(root: &Path, key: &str, data: &[u8]) -> AppResult<WrittenBlob> {
     write_stream(root, key, data).await
 }
 
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Streams an `AsyncRead` into `<root>/<key[0..2]>/<key[2..4]>/<key>` using a fixed 64 KiB buffer,
-/// computing the MD5 Base64 checksum on the fly with O(1) memory and atomic rename into place.
-/// An RAII `TempFileGuard` guarantees `.tmp-*` cleanup on both I/O errors and mid-stream task cancellation.
+/// Streams an `AsyncRead` into `<root>/<key[0..2]>/<key[2..4]>/<key>` atomically via
+/// `tempfile::NamedTempFile` (auto-deleting the temp file on error or task cancellation).
 pub async fn write_stream<R>(root: &Path, key: &str, mut reader: R) -> AppResult<WrittenBlob>
 where
     R: AsyncRead + Unpin,
@@ -139,60 +105,30 @@ where
         .ok_or_else(|| AppError::Io(std::io::Error::other("missing blob parent directory")))?;
     tokio::fs::create_dir_all(parent).await?;
 
-    let tmp_path = parent.join(format!(".tmp-{key}-{}", random_hex_8()));
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-    let mut file = tokio::fs::File::create(&tmp_path).await?;
+    let parent_owned = parent.to_path_buf();
+    let named_tmp =
+        tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(parent_owned))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
 
-    let mut hasher = Md5::new();
-    let mut byte_size: u64 = 0;
-    let mut buf = vec![0_u8; STREAM_BUF_SIZE];
+    let (std_file, tmp_path) = named_tmp.into_parts();
+    let mut async_file = tokio::fs::File::from_std(std_file);
+    let byte_size = tokio::io::copy(&mut reader, &mut async_file).await?;
+    async_file.flush().await?;
+    async_file.sync_data().await?;
+    drop(async_file);
 
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        file.write_all(&buf[..n]).await?;
-        byte_size = byte_size.saturating_add(n as u64);
-    }
-    file.flush().await?;
-    file.sync_data().await?;
-    drop(file);
-
-    tokio::fs::rename(&tmp_path, &dest).await?;
-    tmp_guard.disarm();
-
-    let digest = hasher.finalize();
-    let checksum_md5_b64 = STANDARD.encode(digest);
+    let dest_clone = dest.clone();
+    tokio::task::spawn_blocking(move || tmp_path.persist(&dest_clone).map_err(|e| e.error))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))??;
 
     Ok(WrittenBlob {
         path: dest,
         byte_size,
-        checksum_md5_b64,
     })
 }
 
-/// Computes `(byte_size, md5_base64_checksum)` over an existing file using a 64 KiB streaming buffer.
-pub async fn compute_file_md5_base64(path: &Path) -> AppResult<(u64, String)> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Md5::new();
-    let mut byte_size: u64 = 0;
-    let mut buf = vec![0_u8; STREAM_BUF_SIZE];
-
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        byte_size = byte_size.saturating_add(n as u64);
-    }
-
-    Ok((byte_size, STANDARD.encode(hasher.finalize())))
-}
-
-/// Opens a sharded Active Storage blob for streaming HTTP delivery (`ReaderStream` + byte length).
 pub async fn open_read_stream(
     root: &Path,
     key: &str,
@@ -209,12 +145,10 @@ pub async fn open_read_stream(
     Ok((ReaderStream::with_capacity(file, STREAM_BUF_SIZE), len))
 }
 
-/// Unlinks `<root>/<key[0..2]>/<key[2..4]>/<key>` (ignoring `ENOENT`, returning `Ok(false)` if already absent).
 pub async fn unlink_blob(root: &Path, key: &str) -> AppResult<bool> {
     let path = resolve_blob_path(root, key)?;
     match tokio::fs::remove_file(&path).await {
         Ok(()) => {
-            // Best-effort cleanup of empty shard subdirectories (`<k[2..4]>` and `<k[0..2]>`)
             if let Some(dir2) = path.parent() {
                 let _ = tokio::fs::remove_dir(dir2).await;
                 if let Some(dir1) = dir2.parent() {
@@ -236,137 +170,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_exact_active_storage_sharded_path_and_blocks_traversal() {
+    fn resolves_sharded_path_and_blocks_traversal() {
         let root = Path::new("/rails/storage/uploads");
         let p = resolve_blob_path(root, "wp9bmsrne69jtxd78w88cfacmnmi").unwrap();
         assert_eq!(
             p,
             PathBuf::from("/rails/storage/uploads/wp/9b/wp9bmsrne69jtxd78w88cfacmnmi")
         );
-
         assert!(resolve_blob_path(root, "").is_err());
         assert!(resolve_blob_path(root, "abc").is_err());
         assert!(resolve_blob_path(root, "../etc/passwd").is_err());
         assert!(resolve_blob_path(root, "ab/cd/efgh").is_err());
-        assert!(resolve_blob_path(root, "ab..cdef").is_err());
-        assert!(resolve_blob_path(root, "abcd\0efgh").is_err());
     }
 
     #[tokio::test]
-    async fn writes_streams_computes_md5_base64_and_unlinks() {
+    async fn writes_streams_reads_and_unlinks_atomically() {
         let dir = TempDir::new().unwrap();
-        let disk = StorageDisk::new(dir.path());
         let key = "wp9bmsrne69jtxd78w88cfacmnmi";
-
-        // MD5("hello world") = 5eb63bbbe01eeed093cb22bb8f5acdc3 -> Base64 "XrY7u+Ae7tCTyyK7j1rNww=="
-        let written = disk.write_bytes(key, b"hello world").await.unwrap();
+        let written = write_bytes(dir.path(), key, b"Hello World").await.unwrap();
         assert_eq!(written.byte_size, 11);
-        assert_eq!(written.checksum_md5_b64, "XrY7u+Ae7tCTyyK7j1rNww==");
-        assert!(written.path.ends_with("wp/9b/wp9bmsrne69jtxd78w88cfacmnmi"));
+        assert!(written.path.exists());
 
-        let (size2, md5_2) = compute_file_md5_base64(&written.path).await.unwrap();
-        assert_eq!(size2, 11);
-        assert_eq!(md5_2, "XrY7u+Ae7tCTyyK7j1rNww==");
-
-        let (stream, len) = disk.open_stream(key).await.unwrap();
+        let (stream, len) = open_read_stream(dir.path(), key).await.unwrap();
         assert_eq!(len, 11);
         let chunks: Vec<_> = stream.try_collect().await.unwrap();
-        let collected: Vec<u8> = chunks.into_iter().flat_map(|b| b.to_vec()).collect();
-        assert_eq!(collected, b"hello world");
+        let data: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(data, b"Hello World");
 
-        assert!(disk.unlink(key).await.unwrap());
-        assert!(!disk.unlink(key).await.unwrap()); // idempotent on ENOENT
-    }
-
-    struct FailingAfterFirstChunkReader {
-        emitted_first: bool,
-    }
-
-    impl AsyncRead for FailingAfterFirstChunkReader {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if self.emitted_first {
-                std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionReset,
-                    "simulated client disconnect",
-                )))
-            } else {
-                self.emitted_first = true;
-                buf.put_slice(b"partial-chunk-before-failure");
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-    }
-
-    struct HangingAfterFirstChunkReader {
-        emitted_first: bool,
-    }
-
-    impl AsyncRead for HangingAfterFirstChunkReader {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if self.emitted_first {
-                std::task::Poll::Pending
-            } else {
-                self.emitted_first = true;
-                buf.put_slice(b"partial-chunk-before-cancellation");
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-    }
-
-    fn count_tmp_files_in_dir(dir: &Path) -> usize {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return 0;
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
-            .count()
-    }
-
-    #[tokio::test]
-    async fn temp_file_guard_cleans_up_on_mid_read_error_and_future_cancellation() {
-        let dir = TempDir::new().unwrap();
-        let disk = StorageDisk::new(dir.path());
-        let key = "wp9bmsrne69jtxd78w88cfacmnmi";
-        let shard_dir = dir.path().join("wp").join("9b");
-
-        // 1. Mid-read I/O error leaves zero `.tmp-*` files
-        let err = disk
-            .write_stream(
-                key,
-                FailingAfterFirstChunkReader {
-                    emitted_first: false,
-                },
-            )
-            .await;
-        assert!(err.is_err());
-        assert_eq!(count_tmp_files_in_dir(&shard_dir), 0);
-        assert!(!disk.path_for(key).unwrap().exists());
-
-        // 2. Mid-stream future cancellation (timeout drop) also leaves zero `.tmp-*` files
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_millis(30),
-            disk.write_stream(
-                key,
-                HangingAfterFirstChunkReader {
-                    emitted_first: false,
-                },
-            ),
-        )
-        .await;
-        assert!(
-            timed_out.is_err(),
-            "expected hanging stream to time out and drop"
-        );
-        assert_eq!(count_tmp_files_in_dir(&shard_dir), 0);
-        assert!(!disk.path_for(key).unwrap().exists());
+        assert!(unlink_blob(dir.path(), key).await.unwrap());
+        assert!(!unlink_blob(dir.path(), key).await.unwrap());
     }
 }

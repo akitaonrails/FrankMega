@@ -22,7 +22,6 @@ use topcoat::{
 use crate::{
     AppState,
     db::{
-        active_storage,
         shared_files::{self, SharedFileRow, SharedFileWithOwner},
         timestamp::SqliteTimestamp,
     },
@@ -174,13 +173,9 @@ async fn send_blob(
     file: &SharedFileRow,
     disposition: &str,
 ) -> TopcoatResult<Response> {
-    let blob = active_storage::find_blob_for_shared_file(state.db.pool(), file.id)
-        .await
-        .map_err(internal_error)?
-        .ok_or_else(|| internal_error("shared file has no attached blob"))?;
     let (stream, len) = state
         .storage_disk
-        .open_stream(&blob.key)
+        .open_stream(&file.storage_key)
         .await
         .map_err(internal_error)?;
 

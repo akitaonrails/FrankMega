@@ -1381,8 +1381,6 @@ async fn profile_password_update_sole_admin_guard_cascade_delete_terms_locales_a
             max_downloads: frank_mega::db::shared_files::NumericInput::Value(5),
             ttl_hours: frank_mega::db::shared_files::NumericInput::Value(24),
             blob_key,
-            blob_checksum: "dGVzdA==",
-            service_name: "local",
             default_disk_quota_bytes: 5 * 1024 * 1024,
             disk_quota_grace_bytes: 1024 * 1024,
             max_upload_size_bytes: 5 * 1024 * 1024,

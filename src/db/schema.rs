@@ -1,37 +1,11 @@
 use sqlx::SqlitePool;
 
-use crate::{
-    db::{allowed_mime_types, timestamp::SqliteTimestamp},
-    error::AppResult,
-};
+use crate::{db::allowed_mime_types, error::AppResult};
 
-/// All 13 Rails migration versions present in `FrankMega` v1.0.2 (`db/schema.rb` version `2026_08_15_195227`).
-pub const RAILS_SCHEMA_MIGRATION_VERSIONS: &[&str; 13] = &[
-    "20260221144155",
-    "20260221144156",
-    "20260221144217",
-    "20260221144227",
-    "20260221144228",
-    "20260221144806",
-    "20260221144807",
-    "20260221145533",
-    "20260221145649",
-    "20260221170233",
-    "20260221180000",
-    "20260221200000",
-    "20260815195227",
-];
-
-const SCHEMA_DDL: &[&str] = &[
-    r#"CREATE TABLE IF NOT EXISTS "schema_migrations" (
-        "version" varchar NOT NULL PRIMARY KEY
-    )"#,
-    r#"CREATE TABLE IF NOT EXISTS "ar_internal_metadata" (
-        "key" varchar NOT NULL PRIMARY KEY,
-        "value" varchar,
-        "created_at" datetime(6) NOT NULL,
-        "updated_at" datetime(6) NOT NULL
-    )"#,
+/// Clean 7-table SQLite schema (`users`, `sessions`, `webauthn_credentials`, `invitations`,
+/// `shared_files`, `allowed_mime_types`, `bans`) with `ON DELETE CASCADE` / `ON DELETE SET NULL`
+/// foreign keys and `storage_key` directly on `shared_files` (retiring Rails' 5 metadata/ActiveStorage tables).
+pub const SCHEMA_DDL: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS "users" (
         "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
         "banned" boolean DEFAULT FALSE NOT NULL,
@@ -41,7 +15,7 @@ const SCHEMA_DDL: &[&str] = &[
         "email_address" varchar NOT NULL,
         "last_otp_at" datetime(6),
         "otp_required" boolean DEFAULT FALSE NOT NULL,
-        "otp_secret" varchar,
+        "otp_secret" text,
         "password_digest" varchar NOT NULL,
         "role" varchar DEFAULT 'user' NOT NULL,
         "terms_accepted_at" datetime(6),
@@ -56,7 +30,7 @@ const SCHEMA_DDL: &[&str] = &[
         "updated_at" datetime(6) NOT NULL,
         "user_agent" varchar,
         "user_id" integer NOT NULL,
-        CONSTRAINT "fk_rails_758836b4f0" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+        FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
     )"#,
     r#"CREATE INDEX IF NOT EXISTS "index_sessions_on_expires_at" ON "sessions" ("expires_at")"#,
     r#"CREATE INDEX IF NOT EXISTS "index_sessions_on_user_id" ON "sessions" ("user_id")"#,
@@ -65,11 +39,11 @@ const SCHEMA_DDL: &[&str] = &[
         "created_at" datetime(6) NOT NULL,
         "external_id" varchar NOT NULL,
         "nickname" varchar,
-        "public_key" varchar NOT NULL,
+        "public_key" text NOT NULL,
         "sign_count" integer DEFAULT 0 NOT NULL,
         "updated_at" datetime(6) NOT NULL,
         "user_id" integer NOT NULL,
-        CONSTRAINT "fk_rails_a4355aef77" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+        FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
     )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS "index_webauthn_credentials_on_external_id" ON "webauthn_credentials" ("external_id")"#,
     r#"CREATE INDEX IF NOT EXISTS "index_webauthn_credentials_on_user_id" ON "webauthn_credentials" ("user_id")"#,
@@ -82,8 +56,8 @@ const SCHEMA_DDL: &[&str] = &[
         "updated_at" datetime(6) NOT NULL,
         "used_at" datetime(6),
         "used_by_id" integer,
-        CONSTRAINT "fk_rails_1e69da856c" FOREIGN KEY ("created_by_id") REFERENCES "users" ("id"),
-        CONSTRAINT "fk_rails_826c252b32" FOREIGN KEY ("used_by_id") REFERENCES "users" ("id")
+        FOREIGN KEY ("created_by_id") REFERENCES "users" ("id") ON DELETE CASCADE,
+        FOREIGN KEY ("used_by_id") REFERENCES "users" ("id") ON DELETE SET NULL
     )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS "index_invitations_on_code" ON "invitations" ("code")"#,
     r#"CREATE INDEX IF NOT EXISTS "index_invitations_on_created_by_id" ON "invitations" ("created_by_id")"#,
@@ -98,10 +72,11 @@ const SCHEMA_DDL: &[&str] = &[
         "file_size" bigint NOT NULL,
         "max_downloads" integer DEFAULT 5 NOT NULL,
         "original_filename" varchar NOT NULL,
+        "storage_key" varchar NOT NULL DEFAULT '',
         "ttl_hours" integer DEFAULT 24 NOT NULL,
         "updated_at" datetime(6) NOT NULL,
         "user_id" integer NOT NULL,
-        CONSTRAINT "fk_rails_e57b8890c3" FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+        FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE CASCADE
     )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS "index_shared_files_on_download_hash" ON "shared_files" ("download_hash")"#,
     r#"CREATE INDEX IF NOT EXISTS "index_shared_files_on_expires_at" ON "shared_files" ("expires_at")"#,
@@ -125,63 +100,65 @@ const SCHEMA_DDL: &[&str] = &[
     )"#,
     r#"CREATE INDEX IF NOT EXISTS "index_bans_on_expires_at" ON "bans" ("expires_at")"#,
     r#"CREATE INDEX IF NOT EXISTS "index_bans_on_ip_address" ON "bans" ("ip_address")"#,
-    r#"CREATE TABLE IF NOT EXISTS "active_storage_blobs" (
-        "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-        "byte_size" bigint NOT NULL,
-        "checksum" varchar,
-        "content_type" varchar,
-        "created_at" datetime(6) NOT NULL,
-        "filename" varchar NOT NULL,
-        "key" varchar NOT NULL,
-        "metadata" text,
-        "service_name" varchar NOT NULL
-    )"#,
-    r#"CREATE UNIQUE INDEX IF NOT EXISTS "index_active_storage_blobs_on_key" ON "active_storage_blobs" ("key")"#,
-    r#"CREATE TABLE IF NOT EXISTS "active_storage_attachments" (
-        "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-        "blob_id" bigint NOT NULL,
-        "created_at" datetime(6) NOT NULL,
-        "name" varchar NOT NULL,
-        "record_id" bigint NOT NULL,
-        "record_type" varchar NOT NULL,
-        CONSTRAINT "fk_rails_c3b3935057" FOREIGN KEY ("blob_id") REFERENCES "active_storage_blobs" ("id")
-    )"#,
-    r#"CREATE INDEX IF NOT EXISTS "index_active_storage_attachments_on_blob_id" ON "active_storage_attachments" ("blob_id")"#,
-    r#"CREATE UNIQUE INDEX IF NOT EXISTS "index_active_storage_attachments_uniqueness" ON "active_storage_attachments" ("record_type", "record_id", "name", "blob_id")"#,
-    r#"CREATE TABLE IF NOT EXISTS "active_storage_variant_records" (
-        "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-        "blob_id" bigint NOT NULL,
-        "variation_digest" varchar NOT NULL,
-        CONSTRAINT "fk_rails_993965df05" FOREIGN KEY ("blob_id") REFERENCES "active_storage_blobs" ("id")
-    )"#,
-    r#"CREATE UNIQUE INDEX IF NOT EXISTS "index_active_storage_variant_records_uniqueness" ON "active_storage_variant_records" ("blob_id", "variation_digest")"#,
 ];
 
-/// Idempotently creates all 12 Rails 8.1 tables & indexes, records `schema_migrations` versions,
-/// and seeds the 33 default `AllowedMimeType` rows via `find_or_create` semantics.
-pub async fn bootstrap_schema_and_seeds(pool: &SqlitePool, env_name: &str) -> AppResult<()> {
+/// Idempotently bootstraps the 7-table SQLite schema, migrates any legacy Rails `active_storage_*`
+/// blob keys onto `shared_files.storage_key` if upgrading an older database, and seeds the 33 MIME types.
+pub async fn bootstrap_schema_and_seeds(pool: &SqlitePool, _env_name: &str) -> AppResult<()> {
     for ddl in SCHEMA_DDL {
-        // Static DDL from `SCHEMA_DDL`, never user input.
         sqlx::query(sqlx::AssertSqlSafe(*ddl)).execute(pool).await?;
     }
 
-    for &version in RAILS_SCHEMA_MIGRATION_VERSIONS {
-        sqlx::query(r#"INSERT OR IGNORE INTO "schema_migrations" ("version") VALUES (?)"#)
-            .bind(version)
-            .execute(pool)
-            .await?;
+    migrate_legacy_active_storage_if_present(pool).await?;
+    allowed_mime_types::seed_defaults(pool).await?;
+    Ok(())
+}
+
+async fn migrate_legacy_active_storage_if_present(pool: &SqlitePool) -> AppResult<()> {
+    let has_storage_key: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM pragma_table_info('shared_files') WHERE name = 'storage_key'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if has_storage_key.is_none() {
+        sqlx::query(
+            r#"ALTER TABLE "shared_files" ADD COLUMN "storage_key" varchar NOT NULL DEFAULT ''"#,
+        )
+        .execute(pool)
+        .await?;
     }
 
-    let now = SqliteTimestamp::now();
-    sqlx::query(
-        r#"INSERT OR IGNORE INTO "ar_internal_metadata" ("key", "value", "created_at", "updated_at") VALUES ('environment', ?, ?, ?)"#,
+    let has_legacy_blobs: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'active_storage_blobs'",
     )
-    .bind(env_name)
-    .bind(now)
-    .bind(now)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
+    if has_legacy_blobs.is_some() {
+        sqlx::query(
+            r#"UPDATE "shared_files"
+               SET "storage_key" = COALESCE((
+                   SELECT b."key"
+                   FROM "active_storage_attachments" a
+                   INNER JOIN "active_storage_blobs" b ON b."id" = a."blob_id"
+                   WHERE a."record_type" = 'SharedFile' AND a."record_id" = "shared_files"."id"
+                   LIMIT 1
+               ), "storage_key")
+               WHERE "storage_key" = ''"#,
+        )
+        .execute(pool)
+        .await?;
 
-    allowed_mime_types::seed_defaults(pool).await?;
+        for retired in [
+            r#"DROP TABLE IF EXISTS "active_storage_variant_records""#,
+            r#"DROP TABLE IF EXISTS "active_storage_attachments""#,
+            r#"DROP TABLE IF EXISTS "active_storage_blobs""#,
+            r#"DROP TABLE IF EXISTS "ar_internal_metadata""#,
+            r#"DROP TABLE IF EXISTS "schema_migrations""#,
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(retired))
+                .execute(pool)
+                .await?;
+        }
+    }
     Ok(())
 }

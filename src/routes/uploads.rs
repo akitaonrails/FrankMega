@@ -62,7 +62,7 @@ pub(crate) fn shared_file_limits(state: &AppState) -> SharedFileLimits {
 /// What the direct-upload form submitted.
 #[derive(Default)]
 struct DirectUpload {
-    blob: Option<(String, u64, String)>,
+    blob: Option<(String, u64)>,
     /// A file field with a filename but zero bytes (`uploaded.tempfile.size <= 0`).
     empty_file: bool,
     /// The file exceeded `max_upload_size_bytes`; its bytes were discarded.
@@ -131,7 +131,7 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
                             upload.empty_file = true;
                         }
                         StreamedBlob::Stored { key, blob } => {
-                            upload.blob = Some((key, blob.byte_size, blob.checksum_md5_b64));
+                            upload.blob = Some((key, blob.byte_size));
                         }
                         StreamedBlob::TooLarge { .. } => {
                             upload.too_large = true;
@@ -162,7 +162,7 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
     .await;
 
     if let Err(err) = outcome {
-        if let Some((key, _, _)) = upload.blob.take() {
+        if let Some((key, _)) = upload.blob.take() {
             let _ = state.storage_disk.unlink(&key).await;
         }
         if err.is::<CsrfRejected>() {
@@ -180,7 +180,7 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
     };
 
     if !upload.saw_shared_file_param {
-        if let Some((key, _, _)) = upload.blob.take() {
+        if let Some((key, _)) = upload.blob.take() {
             let _ = state.storage_disk.unlink(&key).await;
         }
         return Ok(bad_request());
@@ -233,7 +233,7 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
         return render_dashboard(cx, StatusCode::UNPROCESSABLE_ENTITY, violations).await;
     }
 
-    let Some((key, byte_size, checksum)) = upload.blob.take() else {
+    let Some((key, byte_size)) = upload.blob.take() else {
         let violations = shared_files::validate_without_file(
             &state.db,
             user_id,
@@ -251,7 +251,6 @@ pub async fn uploads_create(cx: &Cx, multipart: Option<Multipart>) -> TopcoatRes
         user_id,
         &key,
         byte_size,
-        &checksum,
         &upload.filename,
         max_downloads,
         ttl_hours,
@@ -285,7 +284,6 @@ pub(crate) async fn persist_blob_as_shared_file(
     user_id: i64,
     key: &str,
     byte_size: u64,
-    checksum: &str,
     raw_filename: &str,
     max_downloads: NumericInput,
     ttl_hours: NumericInput,
@@ -305,8 +303,6 @@ pub(crate) async fn persist_blob_as_shared_file(
                 max_downloads,
                 ttl_hours,
                 blob_key: key,
-                blob_checksum: checksum,
-                service_name: "local",
                 default_disk_quota_bytes: limits.default_disk_quota_bytes,
                 disk_quota_grace_bytes: limits.disk_quota_grace_bytes,
                 max_upload_size_bytes: limits.max_upload_size_bytes,

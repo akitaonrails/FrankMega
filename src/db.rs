@@ -1,4 +1,3 @@
-pub mod active_storage;
 pub mod allowed_mime_types;
 pub mod bans;
 pub mod invitations;
@@ -252,8 +251,6 @@ mod tests {
                 max_downloads: NumericInput::Value(2),
                 ttl_hours: NumericInput::Value(12),
                 blob_key,
-                blob_checksum: &written.checksum_md5_b64,
-                service_name: "local",
                 default_disk_quota_bytes: 5_368_709_120,
                 disk_quota_grace_bytes: 104_857_600,
                 max_upload_size_bytes: 1_073_741_824,
@@ -439,8 +436,6 @@ mod tests {
                 max_downloads: NumericInput::Value(5),
                 ttl_hours: NumericInput::Value(12),
                 blob_key: "key0000000000000000000000001",
-                blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
-                service_name: "local",
                 default_disk_quota_bytes: 5_368_709_120,
                 disk_quota_grace_bytes: 512 * 1024,
                 max_upload_size_bytes: 1_073_741_824,
@@ -460,8 +455,6 @@ mod tests {
                 max_downloads: NumericInput::Value(5),
                 ttl_hours: NumericInput::Value(1),
                 blob_key: "key0000000000000000000000002",
-                blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
-                service_name: "local",
                 default_disk_quota_bytes: 5_368_709_120,
                 disk_quota_grace_bytes: 512 * 1024,
                 max_upload_size_bytes: 1_073_741_824,
@@ -481,8 +474,6 @@ mod tests {
                 max_downloads: NumericInput::Value(5),
                 ttl_hours: NumericInput::Value(1),
                 blob_key: "key0000000000000000000000003",
-                blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
-                service_name: "local",
                 default_disk_quota_bytes: 5_368_709_120,
                 disk_quota_grace_bytes: 512 * 1024,
                 max_upload_size_bytes: 1_073_741_824,
@@ -1164,8 +1155,6 @@ mod tests {
                 max_downloads: NumericInput::Value(5),
                 ttl_hours: NumericInput::Value(1),
                 blob_key: "key0000000000000000000000010",
-                blob_checksum: "XrY7u+Ae7tCTyyK7j1rNww==",
-                service_name: "local",
                 default_disk_quota_bytes: 5_368_709_120,
                 disk_quota_grace_bytes: 0,
                 max_upload_size_bytes: 1_073_741_824,

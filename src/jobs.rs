@@ -178,8 +178,6 @@ mod tests {
                 max_downloads: NumericInput::Value(5),
                 ttl_hours: NumericInput::Value(2),
                 blob_key: &format!("blob-{name}"),
-                blob_checksum: "checksum",
-                service_name: "local",
                 default_disk_quota_bytes: cfg.user_disk_quota_bytes,
                 disk_quota_grace_bytes: cfg.disk_quota_grace_bytes,
                 max_upload_size_bytes: cfg.max_upload_size_bytes,
