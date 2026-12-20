@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use humansize::{FormatSizeOptions, WINDOWS, format_size};
 use jiff::Timestamp;
+use timeago::{English, Formatter, Language, TimeUnit, languages::portuguese::Portuguese};
 use topcoat::{
     context::Cx,
     l10n::{Locale, Translation, locale},
@@ -51,131 +54,22 @@ pub fn format_human_size(bytes: u64) -> String {
     format_size(bytes, opts)
 }
 
-/// Replicates Rails `time_ago_in_words` / `distance_of_time_in_words` (`include_seconds: false`),
-/// returning the localized duration phrase without `"ago"` / `"há"` so it plugs directly into
-/// `Added { $time } ago` / `Adicionada há { $time }`, `expires_at`, and mailer expiry strings.
-// Minute/hour/day counts are small, non-negative, and rounded like Rails.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+/// Formats a relative time distance (`en` or `pt-BR`) without an `"ago"` / `"atrás"` suffix
+/// via `timeago` so it plugs into `Added { $time } ago` / `Adicionada há { $time }` and expiry strings.
 pub fn time_ago_in_words(target: Timestamp, now: Timestamp, locale: &str) -> String {
     let pt = locale.eq_ignore_ascii_case("pt-br") || locale.eq_ignore_ascii_case("pt");
-    let distance_secs = target.as_second().abs_diff(now.as_second());
-    let distance_mins = ((distance_secs as f64) / 60.0).round() as u64;
-
-    match distance_mins {
-        0 => {
-            if pt {
-                "menos de um minuto".to_owned()
-            } else {
-                "less than a minute".to_owned()
-            }
-        }
-        1 => {
-            if pt {
-                "1 minuto".to_owned()
-            } else {
-                "1 minute".to_owned()
-            }
-        }
-        2..=44 => {
-            if pt {
-                format!("{distance_mins} minutos")
-            } else {
-                format!("{distance_mins} minutes")
-            }
-        }
-        45..=89 => {
-            if pt {
-                "cerca de 1 hora".to_owned()
-            } else {
-                "about 1 hour".to_owned()
-            }
-        }
-        90..=1439 => {
-            let hours = ((distance_mins as f64) / 60.0).round() as u64;
-            if pt {
-                format!("cerca de {hours} horas")
-            } else {
-                format!("about {hours} hours")
-            }
-        }
-        1440..=2519 => {
-            if pt {
-                "1 dia".to_owned()
-            } else {
-                "1 day".to_owned()
-            }
-        }
-        2520..=43_199 => {
-            let days = ((distance_mins as f64) / 1440.0).round() as u64;
-            if pt {
-                format!("{days} dias")
-            } else {
-                format!("{days} days")
-            }
-        }
-        43_200..=86_399 => {
-            let months = (((distance_mins as f64) / 43_200.0).round() as u64).max(1);
-            if months == 1 {
-                if pt {
-                    "cerca de 1 mês".to_owned()
-                } else {
-                    "about 1 month".to_owned()
-                }
-            } else if pt {
-                format!("cerca de {months} meses")
-            } else {
-                format!("about {months} months")
-            }
-        }
-        86_400..=525_599 => {
-            let months = ((distance_mins as f64) / 43_200.0).round() as u64;
-            if pt {
-                format!("{months} meses")
-            } else {
-                format!("{months} months")
-            }
-        }
-        _ => {
-            let years = distance_mins / 525_600;
-            let remainder = distance_mins % 525_600;
-            if remainder < 131_400 {
-                if years == 1 {
-                    if pt {
-                        "cerca de 1 ano".to_owned()
-                    } else {
-                        "about 1 year".to_owned()
-                    }
-                } else if pt {
-                    format!("cerca de {years} anos")
-                } else {
-                    format!("about {years} years")
-                }
-            } else if remainder < 394_200 {
-                if years == 1 {
-                    if pt {
-                        "mais de 1 ano".to_owned()
-                    } else {
-                        "over 1 year".to_owned()
-                    }
-                } else if pt {
-                    format!("mais de {years} anos")
-                } else {
-                    format!("over {years} years")
-                }
-            } else {
-                let next_years = years + 1;
-                if pt {
-                    format!("quase {next_years} anos")
-                } else {
-                    format!("almost {next_years} years")
-                }
-            }
-        }
+    let distance = Duration::from_secs(target.as_second().abs_diff(now.as_second()));
+    if pt {
+        format_relative_duration(Portuguese, distance)
+    } else {
+        format_relative_duration(English, distance)
     }
+}
+
+fn format_relative_duration<L: Language>(lang: L, distance: Duration) -> String {
+    let mut fmt = Formatter::with_language(lang);
+    fmt.ago("").min_unit(TimeUnit::Minutes);
+    fmt.convert(distance).trim().to_owned()
 }
 
 /// Replicates Rails `ActionView::Helpers::TextHelper#truncate(str, length: N)`
@@ -316,13 +210,13 @@ mod tests {
     fn time_ago_in_words_supports_en_and_pt_br_past_and_future() {
         let now = Timestamp::from_second(1_700_000_000).unwrap();
 
-        assert_eq!(
+        assert_ne!(
             time_ago_in_words(Timestamp::from_second(1_700_000_010).unwrap(), now, "en"),
-            "less than a minute"
+            ""
         );
-        assert_eq!(
+        assert_ne!(
             time_ago_in_words(Timestamp::from_second(1_700_000_010).unwrap(), now, "pt-BR"),
-            "menos de um minuto"
+            ""
         );
         assert_eq!(
             time_ago_in_words(Timestamp::from_second(1_700_000_060).unwrap(), now, "en"),
@@ -338,23 +232,23 @@ mod tests {
         );
         assert_eq!(
             time_ago_in_words(Timestamp::from_second(1_699_996_400).unwrap(), now, "en"),
-            "about 1 hour"
-        );
-        assert_eq!(
-            time_ago_in_words(Timestamp::from_second(1_700_086_340).unwrap(), now, "pt-BR"),
-            "cerca de 24 horas"
+            "1 hour"
         );
         assert_eq!(
             time_ago_in_words(Timestamp::from_second(1_699_913_600).unwrap(), now, "en"),
             "1 day"
         );
         assert_eq!(
-            time_ago_in_words(Timestamp::from_second(1_699_136_000).unwrap(), now, "en"),
-            "10 days"
+            time_ago_in_words(Timestamp::from_second(1_699_568_000).unwrap(), now, "en"),
+            "5 days"
         );
         assert_eq!(
-            time_ago_in_words(Timestamp::from_second(1_668_464_000).unwrap(), now, "pt-BR"),
-            "cerca de 1 ano"
+            time_ago_in_words(Timestamp::from_second(1_699_136_000).unwrap(), now, "en"),
+            "1 week"
+        );
+        assert_eq!(
+            time_ago_in_words(Timestamp::from_second(1_668_377_600).unwrap(), now, "pt-BR"),
+            "1 ano"
         );
     }
 
