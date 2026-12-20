@@ -67,8 +67,8 @@ pub async fn registrations_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Respo
     }
 
     let raw_email = form.get_str("user[email_address]").to_owned();
-    let password = form.get_str("user[password]");
-    let password_confirmation = form.get_str("user[password_confirmation]");
+    let password = form.get("user[password]");
+    let password_confirmation = form.get("user[password_confirmation]");
     let terms_accepted = form.get_bool("user[terms_accepted]");
 
     let mut errors =
@@ -77,7 +77,7 @@ pub async fn registrations_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Respo
         errors.push(resolve_plain(&t!(validation_terms_accepted), cx));
     }
 
-    if !errors.is_empty() {
+    let Some(password) = password.filter(|_| errors.is_empty()) else {
         return render_html_response(
             cx,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -93,7 +93,7 @@ pub async fn registrations_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Respo
             },
         )
         .await;
-    }
+    };
 
     match users::register_with_invitation(&state.db, &inv_code, &raw_email, password, true).await {
         Ok(user) => {

@@ -57,18 +57,20 @@ pub async fn profile_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
 
-    let current_password = form.get_str("current_password");
-    let new_password = form.get_str("user[password]");
-    let password_confirmation = form.get_str("user[password_confirmation]");
+    let current_password = form.get("current_password");
+    let new_password = form.get("user[password]").filter(|s| !s.is_empty());
+    let password_confirmation = form
+        .get("user[password_confirmation]")
+        .filter(|s| !s.is_empty());
 
-    let current_ok = auth.user.authenticate(current_password);
+    let current_ok = auth.user.authenticate_opt(current_password);
     let mut errors = Vec::new();
     if !current_ok {
         errors.push(resolve_plain(
             &t!(flash_profiles_current_password_required),
             cx,
         ));
-    } else if !new_password.is_empty() || !password_confirmation.is_empty() {
+    } else if new_password.is_some() || password_confirmation.is_some() {
         collect_password_errors(cx, new_password, password_confirmation, &mut errors);
     }
 
@@ -92,8 +94,8 @@ pub async fn profile_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
         .await;
     }
 
-    if !new_password.is_empty() {
-        users::update_password(state.db.pool(), auth.user.id, new_password)
+    if let Some(pw) = new_password {
+        users::update_password(state.db.pool(), auth.user.id, pw)
             .await
             .map_err(|e| std::io::Error::other(format!("password update failed: {e}")))?;
     }
@@ -120,8 +122,8 @@ async fn destroy_profile_handler(cx: &Cx, form: UrlForm) -> TopcoatResult<Respon
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
 
-    let current_password = form.get_str("current_password");
-    if !auth.user.authenticate(current_password) {
+    let current_password = form.get("current_password");
+    if !auth.user.authenticate_opt(current_password) {
         set_flash_alert(
             cx,
             resolve_plain(&t!(flash_profiles_current_password_required), cx),

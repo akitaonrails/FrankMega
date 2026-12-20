@@ -6,7 +6,7 @@ use sqlx::{FromRow, SqlitePool};
 use crate::{
     crypto::{
         ar_encryption::ArEncryptor,
-        passwords::{hash_password, password_salt_tail_10, verify_password},
+        passwords::{dummy_verify_password, hash_password, password_salt_tail_10, verify_password},
         tokens::constant_time_eq,
         totp::verify_totp_with_drift,
     },
@@ -77,6 +77,16 @@ impl UserRow {
 
     pub fn authenticate(&self, candidate_password: &str) -> bool {
         verify_password(candidate_password, &self.password_digest)
+    }
+
+    pub fn authenticate_opt(&self, candidate_password: Option<&str>) -> bool {
+        candidate_password.map_or_else(
+            || {
+                dummy_verify_password();
+                false
+            },
+            |pw| self.authenticate(pw),
+        )
     }
 }
 

@@ -133,7 +133,7 @@ fn forbidden_host_response() -> Response {
     resp
 }
 
-fn is_syntactically_safe_host(host: &str) -> bool {
+pub(crate) fn is_syntactically_safe_host(host: &str) -> bool {
     if host.len() > 255 {
         return false;
     }

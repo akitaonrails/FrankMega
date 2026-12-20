@@ -51,6 +51,15 @@ impl MailerService {
             });
         }
 
+        if !crate::middleware::host_and_ssl::is_syntactically_safe_host(addr)
+            || crate::middleware::host_and_ssl::split_host_and_port(addr)
+                .is_none_or(|(_, port)| port.is_some())
+        {
+            return Err(AppError::Config(format!(
+                "invalid SMTP_ADDRESS '{addr}' (expected bare hostname or IP)"
+            )));
+        }
+
         let mut builder = if config.smtp_port == 465 {
             SmtpTransport::relay(addr)
                 .map_err(|e| AppError::Config(format!("invalid SMTP relay address '{addr}': {e}")))?
@@ -60,17 +69,18 @@ impl MailerService {
         {
             SmtpTransport::unencrypted(addr).port(config.smtp_port)
         } else {
-            match SmtpTransport::starttls(addr) {
-                Ok(b) => b.port(config.smtp_port),
-                Err(_) => SmtpTransport::unencrypted(addr).port(config.smtp_port),
-            }
+            SmtpTransport::starttls(addr)
+                .map_err(|e| {
+                    AppError::Config(format!("invalid SMTP STARTTLS address '{addr}': {e}"))
+                })?
+                .port(config.smtp_port)
         };
 
         if let Some(ref username) = config.smtp_username
             && !username.is_empty()
         {
-            let password = config.smtp_password.as_deref().unwrap_or("");
-            builder = builder.credentials(username.clone(), password.to_owned());
+            let password = config.smtp_password.clone().unwrap_or_default();
+            builder = builder.credentials(username.clone(), password);
         }
 
         Ok(Self {
@@ -224,5 +234,24 @@ mod tests {
         )
         .unwrap();
         assert!(prod_smtp.memory_transport.is_none());
+
+        // Adversarial regression guard: invalid STARTTLS host must fail closed with Config error,
+        // never silently downgrade to unencrypted cleartext SMTP when credentials are present.
+        let bad_host = AppConfig::from_pairs(
+            &[
+                ("APP_ENV", "production"),
+                ("SECRET_KEY_BASE_DUMMY", "1"),
+                ("SMTP_ADDRESS", "not a valid host!"),
+                ("SMTP_USERNAME", "user"),
+                ("SMTP_PASSWORD", "pw"),
+            ],
+            false,
+        )
+        .unwrap();
+        let err = MailerService::from_config(&bad_host).unwrap_err();
+        assert!(
+            matches!(err, AppError::Config(ref m) if m.contains("invalid SMTP_ADDRESS")),
+            "expected fail-closed Config error, got: {err:?}"
+        );
     }
 }

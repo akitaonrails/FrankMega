@@ -35,14 +35,14 @@ pub async fn session_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     }
 
     let email = form.get_str("email_address");
-    let password = form.get_str("password");
+    let password = form.get("password");
 
     let user_opt = users::find_by_email(state.db.pool(), email)
         .await
         .map_err(|e| std::io::Error::other(format!("login lookup error: {e}")))?;
 
     let Some(user) = user_opt else {
-        dummy_verify_password(password);
+        dummy_verify_password();
         set_flash_alert(
             cx,
             resolve_plain(&t!(flash_sessions_create_invalid_credentials), cx),
@@ -50,7 +50,7 @@ pub async fn session_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
         return Ok(found_redirect("/session/new"));
     };
 
-    if !user.authenticate(password) {
+    if !user.authenticate_opt(password) {
         set_flash_alert(
             cx,
             resolve_plain(&t!(flash_sessions_create_invalid_credentials), cx),

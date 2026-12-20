@@ -159,8 +159,8 @@ pub(crate) fn json_response(status: StatusCode, value: &JsonValue) -> Response {
 pub(crate) fn collect_email_and_password_errors(
     cx: &Cx,
     raw_email: &str,
-    password: &str,
-    password_confirmation: &str,
+    password: Option<&str>,
+    password_confirmation: Option<&str>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
     let norm_email = normalize_email(raw_email);
@@ -176,11 +176,16 @@ pub(crate) fn collect_email_and_password_errors(
 
 pub(crate) fn collect_password_errors(
     cx: &Cx,
-    password: &str,
-    password_confirmation: &str,
+    password: Option<&str>,
+    password_confirmation: Option<&str>,
     errors: &mut Vec<String>,
 ) {
-    if let Err(err) = validate_password(password, Some(password_confirmation)) {
+    let Some(pw) = password.filter(|s| !s.is_empty()) else {
+        errors.push(resolve_plain(&t!(validation_password_blank), cx));
+        return;
+    };
+    let conf = password_confirmation.unwrap_or_default();
+    if let Err(err) = validate_password(pw, Some(conf)) {
         let msg = match err {
             PasswordValidationError::Blank => resolve_plain(&t!(validation_password_blank), cx),
             PasswordValidationError::TooShort { .. } => {

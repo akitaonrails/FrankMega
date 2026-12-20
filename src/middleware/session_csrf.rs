@@ -10,7 +10,7 @@ use topcoat::{
     Result as TopcoatResult,
     context::{Cx, context, try_context},
     cookie::{
-        Cookie, CookieJarCell, Cookies, Key, SameSite, cookie_store, cookies, private_cookies,
+        CookieJarCell, Cookies, Key, SameSite, cookie_store, cookies, private_cookies,
         time as cookie_time, write_cookies,
     },
     router::{
@@ -71,31 +71,17 @@ impl TokenStore for AppSessionTokenStore {
     ) -> TokenStoreFuture<'a, ()> {
         Box::pin(async move {
             let max_age = cookie_time::Duration::try_from(max_age)?;
-            let secure = is_secure_cookie(cx);
-            cookies(cx).add(
-                Cookie::build((SESSION_TOKEN_COOKIE, token.encode()))
-                    .path("/")
-                    .http_only(true)
-                    .same_site(SameSite::Lax)
-                    .secure(secure)
-                    .max_age(max_age)
-                    .build(),
-            );
+            session_token_jar(cx, is_secure_cookie(cx))
+                .override_max_age(max_age)
+                .add((SESSION_TOKEN_COOKIE, token.encode()));
             Ok(())
         })
     }
 
     fn delete<'a>(&'a self, cx: &'a Cx) -> TokenStoreFuture<'a, ()> {
         Box::pin(async move {
-            let secure = is_secure_cookie(cx);
-            cookies(cx).remove(
-                Cookie::build((SESSION_TOKEN_COOKIE, ""))
-                    .path("/")
-                    .http_only(true)
-                    .same_site(SameSite::Lax)
-                    .secure(secure)
-                    .build(),
-            );
+            session_token_jar(cx, is_secure_cookie(cx))
+                .remove((SESSION_TOKEN_COOKIE, String::new()));
             Ok(())
         })
     }
@@ -300,6 +286,14 @@ fn flush_cookies_into(cx: &Cx, secure: bool, headers: &mut HeaderMap) {
     write_cookies(cx, headers);
 }
 
+fn session_token_jar(cx: &Cx, secure: bool) -> impl Cookies + '_ {
+    cookies(cx)
+        .override_path("/")
+        .override_http_only(true)
+        .override_same_site(SameSite::Lax)
+        .override_secure(secure)
+}
+
 fn ephemeral_jar(cx: &Cx, secure: bool) -> impl Cookies + '_ {
     private_cookies(cx)
         .override_path("/")
@@ -386,7 +380,7 @@ impl UrlForm {
     }
 
     pub fn get_str(&self, key: &str) -> &str {
-        self.get(key).unwrap_or("")
+        self.get(key).unwrap_or_default()
     }
 
     pub fn get_trimmed(&self, key: &str) -> &str {
@@ -679,5 +673,58 @@ mod tests {
         assert!(checked.get_bool("user[terms_accepted]"));
         assert!(checked.has_group("user"));
         assert!(!checked.has_group("other"));
+        assert_eq!(checked.get("missing"), None);
+        assert_eq!(checked.get_str("missing"), "");
+    }
+
+    #[test]
+    fn session_token_jar_enforces_httponly_samesite_path_and_secure_override() {
+        let (parts, ()) = topcoat::router::request::Request::builder()
+            .uri("/")
+            .header("cookie", format!("{SESSION_TOKEN_COOKIE}=old-token"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let cx = Cx::new().with(parts).with(CookieJarCell::new());
+
+        session_token_jar(&cx, true)
+            .override_max_age(cookie_time::Duration::hours(24))
+            .add((SESSION_TOKEN_COOKIE, "fresh-token".to_owned()));
+
+        let mut hdrs = HeaderMap::new();
+        write_cookies(&cx, &mut hdrs);
+        let set_cookie = hdrs
+            .get(topcoat::router::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("frank_mega_session_token=fresh-token"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Secure"));
+        assert!(set_cookie.contains("Path=/"));
+        assert!(set_cookie.contains("Max-Age=86400"));
+
+        // Verify removal carries the exact same Path/Secure/HttpOnly/SameSite attributes
+        let (parts2, ()) = topcoat::router::request::Request::builder()
+            .uri("/")
+            .header("cookie", format!("{SESSION_TOKEN_COOKIE}=old-token"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let cx2 = Cx::new().with(parts2).with(CookieJarCell::new());
+        session_token_jar(&cx2, true).remove((SESSION_TOKEN_COOKIE, String::new()));
+        let mut hdrs2 = HeaderMap::new();
+        write_cookies(&cx2, &mut hdrs2);
+        let rm_cookie = hdrs2
+            .get(topcoat::router::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(rm_cookie.starts_with("frank_mega_session_token=;"));
+        assert!(rm_cookie.contains("Secure"));
+        assert!(rm_cookie.contains("HttpOnly"));
+        assert!(rm_cookie.contains("Path=/"));
+        assert!(rm_cookie.contains("Max-Age=0"));
     }
 }

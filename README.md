@@ -137,7 +137,7 @@ src/
   middleware/          # logging, host/SSL, rate limiting + bans, browser gate, headers, session/CSRF
   db/                  # SQLite queries and validations (schema in db/schema.rs)
   services/            # file storage, chunked uploads, MIME sniffing, filename sanitizer, mail, SSE hub, WebAuthn
-  crypto/              # Rails-compatible cookies, ActiveRecord Encryption, passwords, TOTP, tokens
+  crypto/              # Fernet TOTP encryption, JWT reset tokens, bcrypt passwords, TOTP, tokens
   jobs.rs              # recurring cleanup tasks
   ui.rs, ui/           # shared view components
 frontend/              # app.js (all client-side behaviour) + Tailwind styles

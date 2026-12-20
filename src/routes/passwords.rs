@@ -103,13 +103,14 @@ pub async fn passwords_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response>
         return Ok(found_redirect("/passwords/new"));
     }
 
-    let password = form.get_str("password");
-    let password_confirmation = form.get_str("password_confirmation");
-
-    if validate_password(password, Some(password_confirmation)).is_err() {
+    let password_confirmation = form.get("password_confirmation").unwrap_or_default();
+    let Some(password) = form
+        .get("password")
+        .filter(|pw| validate_password(pw, Some(password_confirmation)).is_ok())
+    else {
         set_flash_alert(cx, resolve_plain(&t!(flash_passwords_update_alert), cx));
         return Ok(found_redirect(format!("/passwords/{raw_tok}/edit")));
-    }
+    };
 
     let new_digest =
         hash_password(password).map_err(|e| std::io::Error::other(format!("bcrypt error: {e}")))?;

@@ -53,8 +53,8 @@ pub async fn two_factor_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response
 
     // Step 1: Step-up verification from `/profile` (`otp_code` blank)
     if otp_code.is_empty() {
-        let current_password = form.get_str("current_password");
-        if !auth.user.otp_required && auth.user.authenticate(current_password) {
+        let current_password = form.get("current_password");
+        if !auth.user.otp_required && auth.user.authenticate_opt(current_password) {
             let now_secs = Timestamp::now().as_second();
             with_ephemeral_session(cx, |sess| {
                 sess.two_factor_step_up_at = Some(now_secs);
@@ -131,10 +131,10 @@ async fn destroy_two_factor_handler(cx: &Cx, form: UrlForm) -> TopcoatResult<Res
     let auth = require_user(cx).await?;
     let state = context::<AppState>(cx);
 
-    let current_password = form.get_str("current_password");
+    let current_password = form.get("current_password");
     let otp_code = form.get_trimmed("otp_code");
 
-    let password_ok = auth.user.authenticate(current_password);
+    let password_ok = auth.user.authenticate_opt(current_password);
     let otp_ok = if password_ok {
         users::verify_and_consume_otp(
             &state.db,

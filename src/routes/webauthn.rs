@@ -68,12 +68,9 @@ pub async fn webauthn_credentials_create(cx: &Cx, raw_bytes: Bytes) -> TopcoatRe
         }
     };
 
-    let current_password = payload
-        .get("current_password")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
+    let current_password = payload.get("current_password").and_then(JsonValue::as_str);
 
-    if !auth.user.authenticate(current_password) {
+    if !auth.user.authenticate_opt(current_password) {
         let msg = resolve_plain(
             &t!(flash_webauthn_credentials_current_password_required),
             cx,
@@ -131,8 +128,8 @@ pub async fn webauthn_credentials_destroy(cx: &Cx, form: UrlForm) -> TopcoatResu
     let id = *cred_id(cx)?;
     let state = context::<AppState>(cx);
 
-    let current_password = form.get_str("current_password");
-    if !auth.user.authenticate(current_password) {
+    let current_password = form.get("current_password");
+    if !auth.user.authenticate_opt(current_password) {
         set_flash_alert(
             cx,
             resolve_plain(

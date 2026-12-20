@@ -45,8 +45,8 @@ pub async fn setup_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let token_configured = is_setup_token_configured(state);
     let submitted_token = form.get_str("setup_token");
     let raw_email = form.get_str("user[email_address]").to_owned();
-    let password = form.get_str("user[password]");
-    let password_confirmation = form.get_str("user[password_confirmation]");
+    let password = form.get("user[password]");
+    let password_confirmation = form.get("user[password_confirmation]");
 
     let valid_token = state.config.setup_token.as_deref().is_some_and(|expected| {
         !expected.is_empty()
@@ -65,14 +65,14 @@ pub async fn setup_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     }
 
     let errors = collect_email_and_password_errors(cx, &raw_email, password, password_confirmation);
-    if !errors.is_empty() {
+    let Some(password) = password.filter(|_| errors.is_empty()) else {
         return render_html_response(
             cx,
             StatusCode::UNPROCESSABLE_ENTITY,
             setup_page_view(cx, token_configured, errors, raw_email),
         )
         .await;
-    }
+    };
 
     match users::create_first_admin(&state.db, &raw_email, password).await {
         Ok(admin) => {

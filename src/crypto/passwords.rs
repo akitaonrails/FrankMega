@@ -9,6 +9,9 @@ pub const BCRYPT_COST: u32 = 12;
 pub const MIN_PASSWORD_CHARS: usize = 12;
 pub const MAX_PASSWORD_BYTES: usize = 72;
 
+static DUMMY_BCRYPT_INPUT: LazyLock<String> =
+    LazyLock::new(|| crate::crypto::tokens::random_hex(16));
+
 static DUMMY_BCRYPT_DIGEST: LazyLock<String> = LazyLock::new(|| {
     // Random per process: only its bcrypt cost matters (equalizes timing for unknown emails).
     hash_password_with_cost(&crate::crypto::tokens::random_hex(16), BCRYPT_COST)
@@ -93,20 +96,17 @@ pub fn hash_password_with_cost(password: &str, cost: u32) -> AppResult<String> {
 /// submissions take constant cost-12 `BCrypt` time regardless of whether the account exists.
 pub fn verify_password(candidate: &str, password_digest: &str) -> bool {
     if candidate.is_empty() || candidate.len() > MAX_PASSWORD_BYTES {
-        dummy_verify_password(candidate);
+        dummy_verify_password();
         return false;
     }
     bcrypt::verify(candidate.as_bytes(), password_digest).unwrap_or(false)
 }
 
-/// Performs a full cost-12 `BCrypt` verification against a dummy hash when no user
-/// exists for the submitted email address, matching `User.authenticate_by` timing protection.
-/// Slices raw UTF-8 bytes (`&[u8]`) rather than `&str` so multi-byte characters straddling
-/// byte index 72 never panic.
-pub fn dummy_verify_password(candidate: &str) {
-    let bytes = candidate.as_bytes();
-    let clamped = &bytes[..bytes.len().min(MAX_PASSWORD_BYTES)];
-    let _ = bcrypt::verify(clamped, &DUMMY_BCRYPT_DIGEST);
+/// Performs a full cost-12 `BCrypt` verification against a random per-process dummy hash
+/// when no user exists for the submitted email address (or when the submitted password is
+/// missing or out of length bounds), matching `User.authenticate_by` timing protection.
+pub fn dummy_verify_password() {
+    let _ = bcrypt::verify(DUMMY_BCRYPT_INPUT.as_bytes(), &DUMMY_BCRYPT_DIGEST);
 }
 
 /// Extracts the 29-character `BCrypt` salt prefix (`$2a$12$......................`),
@@ -198,9 +198,8 @@ mod tests {
         );
         assert_eq!(password_salt_tail_10(ruby_digest).unwrap(), "5w8e3R4tCJ");
 
-        // Dummy verify runs without panicking on empty or oversized inputs
-        dummy_verify_password("");
-        dummy_verify_password(&"x".repeat(100));
+        // Dummy verify runs without panicking
+        dummy_verify_password();
     }
 
     #[test]
@@ -218,7 +217,7 @@ mod tests {
         assert!(!straddling_4byte.is_char_boundary(MAX_PASSWORD_BYTES));
 
         for candidate in ["", &straddling_2byte, &all_emojis, &straddling_4byte] {
-            dummy_verify_password(candidate);
+            dummy_verify_password();
             assert!(!verify_password(candidate, &digest));
         }
     }
