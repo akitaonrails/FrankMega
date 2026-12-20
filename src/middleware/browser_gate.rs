@@ -51,80 +51,29 @@ pub fn is_modern_browser_allowed(user_agent: &str) -> bool {
         return true;
     }
 
-    // 1. Internet Explorer (all versions blocked)
-    if ua.contains("MSIE ") || ua.contains("Trident/") {
-        return false;
-    }
-
-    // Ignore known bots/crawlers even if they render with a browser token
-    let lower = ua.to_ascii_lowercase();
-    if lower.contains("bot")
-        || lower.contains("spider")
-        || lower.contains("crawl")
-        || lower.contains("slurp")
-    {
+    let Some(parsed) = woothee::parser::Parser::new().parse(ua) else {
+        return true;
+    };
+    if parsed.category == "crawler" {
         return true;
     }
 
-    // 2. Opera (`OPR/<ver>` or `Opera/<ver>`) — must be checked before Chrome/Safari
-    if let Some((major, _)) = extract_token_version(ua, "OPR/") {
-        return major >= 106;
+    let (major, minor) = parse_version(parsed.version);
+    match parsed.name {
+        "Internet Explorer" => false,
+        "Opera" => major >= 106,
+        "Edge" | "Chrome" => major >= 120,
+        "Firefox" => major >= 121,
+        "Safari" => (major, minor) >= (17, 2),
+        _ => true,
     }
-    if ua.contains("Opera/") || ua.starts_with("Opera ") {
-        if let Some((major, _)) = extract_token_version(ua, "Version/") {
-            return major >= 106;
-        }
-        if let Some((major, _)) = extract_token_version(ua, "Opera/") {
-            return major >= 106;
-        }
-    }
-
-    // 3. Microsoft Edge (`Edg/`, `EdgiOS/`, `EdgA/`, legacy `Edge/`) — check before Chrome/Safari
-    for token in ["Edg/", "EdgiOS/", "EdgA/", "Edge/"] {
-        if let Some((major, _)) = extract_token_version(ua, token) {
-            return major >= 120;
-        }
-    }
-
-    // 4. Firefox (`Firefox/`, `FxiOS/`)
-    for token in ["Firefox/", "FxiOS/"] {
-        if let Some((major, _)) = extract_token_version(ua, token) {
-            return major >= 121;
-        }
-    }
-
-    // 5. Chrome / Chromium (`Chrome/`, `CriOS/`)
-    for token in ["Chrome/", "CriOS/"] {
-        if let Some((major, _)) = extract_token_version(ua, token) {
-            return major >= 120;
-        }
-    }
-
-    // 6. Safari (`Safari/` + `Version/<major>.<minor>`, when not Chrome/Firefox/Opera/Edge)
-    if ua.contains("Safari/")
-        && let Some((major, minor)) = extract_token_version(ua, "Version/")
-    {
-        return (major, minor) >= (17, 2);
-    }
-
-    // Non-browser clients (`curl`, `python-urllib`, `Wget`, native HTTP libraries) are allowed.
-    true
 }
 
-fn extract_token_version(ua: &str, token: &str) -> Option<(u32, u32)> {
-    let idx = ua.find(token)?;
-    let rest = &ua[idx + token.len()..];
-    let ver_token: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if ver_token.is_empty() {
-        return None;
-    }
-    let mut parts = ver_token.split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
-    Some((major, minor))
+fn parse_version(ver: &str) -> (u32, u32) {
+    let mut parts = ver.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor)
 }
 
 #[cfg(test)]
