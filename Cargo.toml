@@ -70,6 +70,7 @@ timeago = { version = "0.6", default-features = false, features = ["translations
 deunicode = "1.6"
 woothee = "0.13"
 moka = { version = "0.12", features = ["sync"] }
+governor = { version = "0.10", default-features = false, features = ["std", "dashmap"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"

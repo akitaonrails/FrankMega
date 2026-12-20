@@ -1,10 +1,11 @@
 use std::{
-    collections::HashMap,
     fmt::Write as _,
-    sync::{Mutex, PoisonError},
+    num::NonZeroU32,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use moka::sync::Cache;
 use sha2::{Digest, Sha256};
 use topcoat::{
@@ -30,7 +31,6 @@ use crate::{
 const BAN_CACHE_TTL: Duration = Duration::from_secs(60);
 const LOGIN_FORM_PEEK_LIMIT: usize = 64 * 1024;
 const MAX_EMAIL_KEY_BYTES: usize = 254;
-const MAX_COUNTER_BUCKETS: usize = 32_768;
 
 /// Trusted reverse-proxy CIDRs passed to Topcoat's built-in `TrustedProxies`
 /// (loopback/RFC1918/ULA + Cloudflare's 15 IPv4 and 7 IPv6 edge ranges).
@@ -81,95 +81,14 @@ fn login_email_bucket_key(email: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone)]
-struct WindowEntry {
-    count: u32,
-    expires_at: Instant,
-}
+type KeyedLimiter = DefaultKeyedRateLimiter<String>;
 
-#[derive(Debug, Default)]
-struct CounterStore {
-    buckets: HashMap<String, WindowEntry>,
-    ops_since_prune: usize,
-}
-
-impl CounterStore {
-    fn check_and_increment(
-        &mut self,
-        key: &str,
-        limit: u32,
-        period: Duration,
-        now: Instant,
-    ) -> bool {
-        if limit == 0 {
-            return false;
-        }
-
-        self.ops_since_prune += 1;
-        if self.ops_since_prune >= 512 || self.buckets.len() >= MAX_COUNTER_BUCKETS {
-            self.ops_since_prune = 0;
-            self.buckets.retain(|_, entry| entry.expires_at > now);
-        }
-
-        if let Some(entry) = self.buckets.get_mut(key)
-            && entry.expires_at > now
-        {
-            if entry.count >= limit {
-                return false;
-            }
-            entry.count += 1;
-            return true;
-        }
-
-        if self.buckets.len() >= MAX_COUNTER_BUCKETS {
-            self.evict_oldest_entries();
-        }
-
-        self.buckets.insert(
-            key.to_owned(),
-            WindowEntry {
-                count: 1,
-                expires_at: now + period,
-            },
-        );
-        true
-    }
-
-    fn evict_oldest_entries(&mut self) {
-        let target_evict = (self.buckets.len() / 8).max(1);
-        let mut expiries: Vec<Instant> = self.buckets.values().map(|e| e.expires_at).collect();
-        let nth = target_evict
-            .saturating_sub(1)
-            .min(expiries.len().saturating_sub(1));
-        let (_, &mut cutoff, _) = expiries.select_nth_unstable(nth);
-
-        let mut remaining_to_drop = target_evict;
-        self.buckets.retain(|_, entry| {
-            if entry.expires_at < cutoff && remaining_to_drop > 0 {
-                remaining_to_drop -= 1;
-                false
-            } else {
-                true
-            }
-        });
-        if remaining_to_drop > 0 {
-            self.buckets.retain(|_, entry| {
-                if entry.expires_at == cutoff && remaining_to_drop > 0 {
-                    remaining_to_drop -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-}
-
-/// Shared `moka`-backed Ban cache + rate-limit buckets.
+/// Shared `moka`-backed Ban cache + `governor` GCRA keyed rate limiters.
 #[derive(Debug)]
 pub struct RateLimitState {
     ban_cache: Cache<String, bool>,
-    counters: Mutex<CounterStore>,
+    limiters: Cache<(u32, u64), Arc<KeyedLimiter>>,
+    invalid_hash_attempts: Mutex<std::collections::HashMap<String, (u32, Instant)>>,
 }
 
 impl Default for RateLimitState {
@@ -185,7 +104,16 @@ impl RateLimitState {
                 .max_capacity(4096)
                 .time_to_live(BAN_CACHE_TTL)
                 .build(),
-            counters: Mutex::new(CounterStore::default()),
+            limiters: Cache::builder().max_capacity(64).build(),
+            invalid_hash_attempts: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Shrinks `governor` keyed state stores by dropping replenished keys.
+    pub fn retain_recent(&self) {
+        for (_, limiter) in &self.limiters {
+            limiter.retain_recent();
+            limiter.shrink_to_fit();
         }
     }
 
@@ -225,39 +153,43 @@ impl RateLimitState {
     }
 
     pub fn check_bucket(&self, key: &str, limit: u32, period: Duration) -> bool {
-        let mut store = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-        store.check_and_increment(key, limit, period, Instant::now())
+        let Some(burst) = NonZeroU32::new(limit) else {
+            return false;
+        };
+        let tier = (limit, period.as_secs());
+        let limiter = self.limiters.get_with(tier, || {
+            let replenish = (period / limit).max(Duration::from_millis(1));
+            let quota = Quota::with_period(replenish)
+                .expect("non-zero replenish period")
+                .allow_burst(burst);
+            Arc::new(RateLimiter::keyed(quota))
+        });
+        limiter.check_key(&key.to_owned()).is_ok()
     }
 
-    /// `InvalidHashAccessJob`: counts invalid `/d/:hash` hits per IP inside a fixed window and
-    /// returns `true` (resetting the counter) once `max_attempts` is reached.
+    /// Counts invalid `/d/:hash` hits per IP inside `window` and returns `true` once `max_attempts` is reached.
     pub fn record_invalid_hash_access(
         &self,
         ip: &str,
         max_attempts: u32,
         window: Duration,
     ) -> bool {
-        let key = format!("invalid_hash:{}", ip.trim());
-        let mut store = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = ip.trim().to_owned();
+        let mut map = self
+            .invalid_hash_attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let count = match store.buckets.get_mut(&key) {
-            Some(entry) if entry.expires_at > now => {
-                entry.count = entry.count.saturating_add(1);
-                entry.count
-            }
-            _ => {
-                store.buckets.insert(
-                    key.clone(),
-                    WindowEntry {
-                        count: 1,
-                        expires_at: now + window,
-                    },
-                );
-                1
-            }
+        map.retain(|_, (_, exp)| *exp > now);
+        let count = if let Some((c, _)) = map.get_mut(&key) {
+            *c = c.saturating_add(1);
+            *c
+        } else {
+            map.insert(key.clone(), (1, now + window));
+            1
         };
         if count >= max_attempts.max(1) {
-            store.buckets.remove(&key);
+            map.remove(&key);
             return true;
         }
         false
@@ -510,13 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn counter_store_enforces_max_bucket_cap_with_oldest_window_eviction() {
-        let mut store = CounterStore::default();
-        let now = Instant::now();
-        for i in 0..(MAX_COUNTER_BUCKETS + 500) {
-            let key = format!("bucket:{i}");
-            assert!(store.check_and_increment(&key, 5, Duration::from_secs(60), now));
-            assert!(store.buckets.len() <= MAX_COUNTER_BUCKETS);
+    fn governor_rate_limiter_enforces_burst_and_retains_recent() {
+        let rl = RateLimitState::new();
+        for _ in 0..5 {
+            assert!(rl.check_bucket("test:ip", 5, Duration::from_secs(60)));
         }
+        assert!(!rl.check_bucket("test:ip", 5, Duration::from_secs(60)));
+        assert!(!rl.check_bucket("zero:ip", 0, Duration::from_secs(60)));
+        rl.retain_recent();
     }
 }
