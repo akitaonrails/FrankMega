@@ -1,3 +1,4 @@
+use humansize::{FormatSizeOptions, WINDOWS, format_size};
 use jiff::Timestamp;
 use topcoat::{
     context::Cx,
@@ -35,87 +36,19 @@ pub fn resolve_plain_in(translation: &Translation<'_>, loc: &Locale) -> String {
     strip_bidi_isolates(&translation.resolve_in(loc))
 }
 
-/// Replicates Rails `ActionView::Helpers::NumberHelper#number_to_human_size(bytes)`
-/// (binary base 1024, 3 significant digits, trailing insignificant zeros stripped).
-// f64 math mirrors Rails number_to_human_size; values are non-negative and far below 2^52 in practice.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+/// Formats byte counts in human-readable binary units (`Bytes`, `KB`, `MB`, `GB`, `TB`) via `humansize`.
 pub fn format_human_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    const TB: u64 = GB * 1024;
-    const PB: u64 = TB * 1024;
-    const EB: u64 = PB * 1024;
-
-    if bytes < KB {
+    if bytes < 1024 {
         return if bytes == 1 {
             "1 Byte".to_owned()
         } else {
             format!("{bytes} Bytes")
         };
     }
-
-    let (divisor, unit) = if bytes < MB {
-        (KB as f64, "KB")
-    } else if bytes < GB {
-        (MB as f64, "MB")
-    } else if bytes < TB {
-        (GB as f64, "GB")
-    } else if bytes < PB {
-        (TB as f64, "TB")
-    } else if bytes < EB {
-        (PB as f64, "PB")
-    } else {
-        (EB as f64, "EB")
-    };
-
-    let value = (bytes as f64) / divisor;
-    let formatted = format_three_sig_figs(value);
-    format!("{formatted} {unit}")
-}
-
-// Rounded non-negative f64 -> u64 mirrors Ruby's Float#round.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn format_three_sig_figs(value: f64) -> String {
-    if value >= 1000.0 {
-        let rounded = (value / 10.0).round() as u64 * 10;
-        return rounded.to_string();
-    }
-
-    let decimals = if value >= 100.0 {
-        0
-    } else if value >= 10.0 {
-        1
-    } else {
-        2
-    };
-
-    let raw = format!("{value:.decimals$}");
-    if let Some((int_part, frac_part)) = raw.split_once('.') {
-        // Handle rounding overflow across magnitude boundary (e.g. 9.996 -> "10.00" or 99.96 -> "100.0")
-        if int_part.len() + frac_part.len() > 3 {
-            let new_decimals = 3_usize.saturating_sub(int_part.len());
-            let adjusted = format!("{value:.new_decimals$}");
-            return strip_trailing_decimal_zeros(&adjusted);
-        }
-    }
-    strip_trailing_decimal_zeros(&raw)
-}
-
-fn strip_trailing_decimal_zeros(raw: &str) -> String {
-    if !raw.contains('.') {
-        return raw.to_owned();
-    }
-    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_owned()
+    let opts = FormatSizeOptions::from(WINDOWS)
+        .decimal_places(1)
+        .decimal_zeroes(0);
+    format_size(bytes, opts)
 }
 
 /// Replicates Rails `time_ago_in_words` / `distance_of_time_in_words` (`include_seconds: false`),
@@ -364,14 +297,14 @@ mod tests {
     }
 
     #[test]
-    fn format_human_size_matches_rails_number_to_human_size() {
+    fn format_human_size_formats_binary_units() {
         assert_eq!(format_human_size(0), "0 Bytes");
         assert_eq!(format_human_size(1), "1 Byte");
         assert_eq!(format_human_size(512), "512 Bytes");
         assert_eq!(format_human_size(1023), "1023 Bytes");
-        assert_eq!(format_human_size(1024), "1 KB");
-        assert_eq!(format_human_size(1536), "1.5 KB");
-        assert_eq!(format_human_size(17_173), "16.8 KB");
+        assert_eq!(format_human_size(1024), "1 kB");
+        assert_eq!(format_human_size(1536), "1.5 kB");
+        assert_eq!(format_human_size(17_173), "16.8 kB");
         assert_eq!(format_human_size(1_048_576), "1 MB");
         assert_eq!(format_human_size(94_371_840), "90 MB");
         assert_eq!(format_human_size(1_073_741_824), "1 GB");
