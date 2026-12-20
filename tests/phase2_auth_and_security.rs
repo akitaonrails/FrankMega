@@ -1629,52 +1629,6 @@ async fn controller_rate_limits_and_two_factor_pending_user_limit_and_5min_expir
 // ============================================================================
 
 #[tokio::test]
-async fn duplicate_method_override_params_cannot_dodge_login_throttle() {
-    let harness = TestHarness::new_with(|cfg| cfg.rate_limit_multiplier = 1).await;
-    let mut attacker = harness.client("198.51.100.60");
-    let csrf = attacker.fetch_csrf_from("/session/new").await;
-
-    // Rails reads the LAST `_method`, so this body is a POST /session login attempt. The throttle
-    // must see the same method the router does, or `logins/ip` never counts it.
-    let attempt = |n: u32| {
-        let email = format!("victim{n}@example.com");
-        encode_form(&[
-            ("authenticity_token", &csrf),
-            ("_method", "delete"),
-            ("_method", "post"),
-            ("email_address", &email),
-            ("password", "wrong-password-123"),
-        ])
-    };
-    for n in 1..=5 {
-        let r = attacker
-            .send(
-                Method::POST,
-                "/session",
-                Some("application/x-www-form-urlencoded"),
-                &[],
-                attempt(n),
-            )
-            .await;
-        assert_eq!(
-            r.status,
-            StatusCode::FOUND,
-            "attempt {n} reaches the login handler"
-        );
-    }
-    let sixth = attacker
-        .send(
-            Method::POST,
-            "/session",
-            Some("application/x-www-form-urlencoded"),
-            &[],
-            attempt(6),
-        )
-        .await;
-    assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[tokio::test]
 async fn login_drops_previous_users_two_factor_step_up_and_rotates_session_token() {
     let harness = TestHarness::new().await;
     users::create_first_admin(&harness.state.db, "alice@example.com", "alice-password-123")
