@@ -62,7 +62,7 @@ flate2 = "1.1"
 base64 = "0.23"
 subtle = "2.6"
 rand = "0.10"
-infer = "0.22"
+file-format = { version = "0.29", features = ["reader"] }
 mime_guess = "2"
 sanitize-filename = "0.6"
 humansize = "2.1"
