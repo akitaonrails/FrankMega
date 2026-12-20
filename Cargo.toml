@@ -67,6 +67,7 @@ mime_guess = "2"
 sanitize-filename = "0.6"
 humansize = "2.1"
 timeago = { version = "0.6", default-features = false, features = ["translations"] }
+deunicode = "1.6"
 ipnet = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
