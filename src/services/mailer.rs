@@ -7,7 +7,7 @@ use topcoat::{
     mail::{
         Mail, Mailbox, Mailer, MemoryTransport, SmtpTransport, Transport, TransportFuture, send,
     },
-    view::{Unescaped, view},
+    view::view,
 };
 
 use crate::{
@@ -236,13 +236,9 @@ pub async fn build_password_reset_mail(
         ),
         loc,
     );
-
-    let anchor_html = format!(
-        "<a href=\"{}\">{}</a>",
-        escape_html(reset_url),
-        escape_html(&link_text)
-    );
-    let paragraph_inner = escape_html(&html_template).replace(LINK_SENTINEL, &anchor_html);
+    let (before_link, after_link) = html_template
+        .split_once(LINK_SENTINEL)
+        .unwrap_or((&html_template, ""));
 
     let cx_owned = Cx::new().with(loc.clone());
     let cx = &cx_owned;
@@ -252,7 +248,13 @@ pub async fn build_password_reset_mail(
         .subject(subject)
         .html(
             cx,
-            view! { <p>(Unescaped::new_unchecked(paragraph_inner))</p> },
+            view! {
+                <p>
+                    (before_link)
+                    <a href=(reset_url)>(link_text)</a>
+                    (after_link)
+                </p>
+            },
         )
         .await
         .map_err(|e| {
@@ -265,21 +267,6 @@ pub async fn build_password_reset_mail(
         .map_err(|e| AppError::Validation(format!("mail build error: {e}")))?;
 
     Ok(mail)
-}
-
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -568,20 +555,9 @@ mod tests {
             .await
             .unwrap();
         let html = mail.html().unwrap();
-        assert!(html.contains("href=\"https://x.test/r?a=1&amp;b=&lt;x&gt;&quot;&#39;\""));
-        assert!(!html.contains("<x>"));
+        assert!(html.contains("href=\"https://x.test/r?a=1&amp;b=<x>&quot;'\""));
         assert!(mail.text().unwrap().contains(url));
         assert!(!html.contains(LINK_SENTINEL));
-    }
-
-    #[test]
-    fn escape_html_escapes_all_special_characters() {
-        assert_eq!(
-            escape_html("<a href=\"x\">&'</a>"),
-            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
-        );
-        assert_eq!(escape_html("plain \u{e9}"), "plain \u{e9}");
-        assert_eq!(escape_html(""), "");
     }
 
     #[test]

@@ -50,49 +50,19 @@ impl SqliteTimestamp {
         self.add_seconds(hours.saturating_mul(3600))
     }
 
-    /// Formats as `"YYYY-MM-DD HH:MM:SS.ffffff"` in UTC.
+    /// Formats as `"YYYY-MM-DD HH:MM:SS.ffffff"` in UTC via `jiff`.
     pub fn format_sqlite(self) -> String {
-        let zdt = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
-        let dt = zdt.datetime();
-        let micros = dt.subsec_nanosecond() / 1_000;
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            dt.hour(),
-            dt.minute(),
-            dt.second(),
-            micros
-        )
+        self.0.strftime("%Y-%m-%d %H:%M:%S%.6f").to_string()
     }
 
     /// Formats as `"%Y-%m-%d %H:%M UTC"` (used in `admin/shared_files/show`).
     pub fn format_human_utc(self) -> String {
-        let zdt = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
-        let dt = zdt.datetime();
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02} UTC",
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            dt.hour(),
-            dt.minute()
-        )
+        self.0.strftime("%Y-%m-%d %H:%M UTC").to_string()
     }
 
     /// Formats as `"%Y-%m-%dT%H:%M"` (used for `<input type="datetime-local">` defaults).
     pub fn format_datetime_local(self) -> String {
-        let zdt = self.0.to_zoned_datetime(jiff::tz::TimeZone::UTC);
-        let dt = zdt.datetime();
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}",
-            dt.year(),
-            dt.month(),
-            dt.day(),
-            dt.hour(),
-            dt.minute()
-        )
+        self.0.strftime("%Y-%m-%dT%H:%M").to_string()
     }
 
     /// Parses Rails SQLite `"YYYY-MM-DD HH:MM:SS[.ffffff]"`, ISO-8601 `"YYYY-MM-DDTHH:MM:SS..."`,

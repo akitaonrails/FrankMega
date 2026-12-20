@@ -69,6 +69,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"
 indexmap = { version = "2", features = ["serde"] }
 url = "2"
+email_address = { version = "0.2", default-features = false }
 tempfile = "3"
 
 [build-dependencies]

@@ -87,56 +87,15 @@ pub fn normalize_email(raw: &str) -> String {
     raw.trim().to_lowercase()
 }
 
-/// Validates email format matching Ruby's `URI::MailTo::EMAIL_REGEXP`.
+/// Validates email address syntax using RFC-compliant `email_address` parsing
+/// restricted to bare ASCII `local@domain` addresses (no display text, comments, or IP literals).
 pub fn is_valid_email(email: &str) -> bool {
-    if email.is_empty() || email.len() > 254 || email.contains(char::is_whitespace) {
-        return false;
-    }
-    let Some((local, domain)) = email.split_once('@') else {
-        return false;
-    };
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || domain.starts_with('-')
-        || domain.ends_with('-')
-        || domain.contains("..")
-    {
-        return false;
-    }
-    local.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '!' | '#'
-                    | '$'
-                    | '%'
-                    | '&'
-                    | '\''
-                    | '*'
-                    | '+'
-                    | '-'
-                    | '/'
-                    | '='
-                    | '?'
-                    | '^'
-                    | '_'
-                    | '`'
-                    | '{'
-                    | '|'
-                    | '}'
-                    | '~'
-                    | '.'
-            )
-    }) && domain.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    })
+    !email.is_empty()
+        && email.len() <= 254
+        && email.is_ascii()
+        && !email.contains(char::is_whitespace)
+        && !email.contains(['<', '>', '"', '[', ']', '(', ')'])
+        && email_address::EmailAddress::is_valid(email)
 }
 
 pub async fn count_users(pool: &SqlitePool) -> AppResult<i64> {
@@ -690,10 +649,9 @@ pub async fn unban_user(pool: &SqlitePool, user_id: i64) -> AppResult<()> {
 
 /// FK-safe cascade user deletion under `PRAGMA foreign_keys = ON` and `BEGIN IMMEDIATE`:
 /// 1. Refuses to delete the sole remaining admin.
-/// 2. Purges `active_storage_variant_records`, `active_storage_attachments`, `active_storage_blobs`, and `shared_files`.
-/// 3. Deletes `sessions` and `webauthn_credentials`.
-/// 4. Nullifies `invitations.used_by_id` and deletes `invitations` where `created_by_id = user_id`.
-/// 5. Deletes the `users` row, commits, and unlinks sharded files on disk if `storage_root` is provided.
+/// 2. Collects `shared_files.storage_key` values for post-commit disk cleanup.
+/// 3. Deletes the `users` row (`ON DELETE CASCADE` / `ON DELETE SET NULL` cleans up dependent rows)
+///    and unlinks sharded files on disk if `storage_root` is provided.
 pub async fn delete_user_cascade(
     db: &DbPool,
     user_id: i64,
