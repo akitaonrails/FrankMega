@@ -149,7 +149,7 @@ mod tests {
 
     async fn test_state(configure: impl FnOnce(&mut AppConfig)) -> (TempDir, AppState) {
         let dir = TempDir::new().unwrap();
-        let mut cfg = AppConfig::from_lookup_with_fs(|_| None, false).unwrap();
+        let mut cfg = AppConfig::from_pairs(&[], false).unwrap();
         cfg.env = AppEnv::Test;
         cfg.host = "mega.akitando.io".to_owned();
         cfg.database_path = dir.path().join("test.sqlite3");

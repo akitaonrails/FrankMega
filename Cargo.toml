@@ -71,6 +71,7 @@ indexmap = { version = "2", features = ["serde"] }
 url = "2"
 email_address = { version = "0.2", default-features = false }
 tempfile = "3"
+envy = "0.4"
 
 [build-dependencies]
 topcoat = { version = "0.12.1", default-features = false, features = ["tailwind"] }

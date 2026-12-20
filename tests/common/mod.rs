@@ -27,7 +27,7 @@ impl TestHarness {
         F: FnOnce(&mut AppConfig),
     {
         let dir = TempDir::new().expect("tempdir");
-        let mut cfg = AppConfig::from_lookup_with_fs(|_| None, false).expect("default config");
+        let mut cfg = AppConfig::from_pairs(&[], false).expect("default config");
         cfg.env = AppEnv::Test;
         cfg.host = "mega.akitando.io".to_owned();
         cfg.force_ssl = true;

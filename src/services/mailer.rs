@@ -319,10 +319,7 @@ mod tests {
         assert!(text_pt.contains(reset_url));
     }
 
-    use std::{
-        collections::HashMap,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use topcoat::mail::{Receipt, SendError};
 
@@ -356,11 +353,7 @@ mod tests {
     }
 
     fn config(pairs: &[(&str, &str)]) -> AppConfig {
-        let vars: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
-        AppConfig::from_lookup_with_fs(|k| vars.get(k).cloned(), false).unwrap()
+        AppConfig::from_pairs(pairs, false).unwrap()
     }
 
     const PROD: [(&str, &str); 2] = [("RAILS_ENV", "production"), ("SECRET_KEY_BASE_DUMMY", "1")];

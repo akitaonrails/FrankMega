@@ -184,7 +184,7 @@ mod tests {
         let storage_path = dir.path().join("uploads");
         let chunk_dir = dir.path().join("chunks");
 
-        let mut cfg = AppConfig::from_lookup_with_fs(|_| None, false).unwrap();
+        let mut cfg = AppConfig::from_pairs(&[], false).unwrap();
         cfg.host = "mega.akitando.io".to_owned();
         cfg.database_path = db_path;
         cfg.storage_path = storage_path;
