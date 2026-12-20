@@ -53,10 +53,8 @@ webauthn-rs-core = "0.6.3"
 webauthn-rs-proto = "0.6.3"
 serde_cbor_2 = "0.13"
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
-pbkdf2 = { version = "0.13", features = ["hmac"] }
-hmac = "0.13"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 sha2 = "0.11"
-sha1 = "0.11"
 md-5 = "0.11"
 base64 = "0.23"
 subtle = "2.6"

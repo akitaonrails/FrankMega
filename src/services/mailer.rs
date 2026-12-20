@@ -12,7 +12,7 @@ use topcoat::{
 
 use crate::{
     config::{AppConfig, AppEnv},
-    crypto::rails_verifier::PASSWORD_RESET_TTL_SECS,
+    crypto::reset_tokens::PASSWORD_RESET_TTL_SECS,
     error::{AppError, AppResult},
     i18n::{resolve_plain_in, t, time_ago_in_words},
 };

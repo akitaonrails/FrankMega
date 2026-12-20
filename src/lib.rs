@@ -18,7 +18,7 @@ use topcoat::{
 
 use crate::{
     config::AppConfig,
-    crypto::{ArEncryptor, RailsVerifier},
+    crypto::{ArEncryptor, ResetTokenSigner},
     db::DbPool,
     error::AppResult,
     middleware::{
@@ -39,7 +39,7 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: DbPool,
     pub ar_encryptor: ArEncryptor,
-    pub rails_verifier: RailsVerifier,
+    pub reset_tokens: ResetTokenSigner,
     pub storage_disk: StorageDisk,
     pub chunked_uploads: ChunkedUploadStore,
     pub notifications: NotificationHub,
@@ -59,7 +59,7 @@ impl AppState {
             &config.ar_encryption_primary_key,
             &config.ar_encryption_key_derivation_salt,
         );
-        let rails_verifier = RailsVerifier::new(&config.secret_key_base);
+        let reset_tokens = ResetTokenSigner::new(&config.secret_key_base);
         let storage_disk = StorageDisk::new(&config.storage_path);
         let chunked_uploads = ChunkedUploadStore::new(&config.tmp_chunk_dir);
         let notifications = NotificationHub::new();
@@ -75,7 +75,7 @@ impl AppState {
             config: Arc::new(config),
             db,
             ar_encryptor,
-            rails_verifier,
+            reset_tokens,
             storage_disk,
             chunked_uploads,
             notifications,

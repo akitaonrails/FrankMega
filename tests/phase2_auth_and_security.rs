@@ -459,13 +459,13 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
     .await
     .unwrap();
 
-    let rails_signed_cookie = harness.state.rails_verifier.sign_session_cookie(
+    let signed_cookie = frank_mega::middleware::sign_session_id_cookie_value(
+        &harness.state.cookie_key,
         rails_session.id,
-        Some(Timestamp::now() + jiff::SignedDuration::from_hours(720)),
     );
 
     let mut cutover_client = harness.client("198.51.100.61");
-    cutover_client.set_cookie("session_id", &rails_signed_cookie);
+    cutover_client.set_cookie("session_id", &signed_cookie);
 
     let profile_resp = cutover_client.get("/profile").await;
     assert_eq!(
@@ -514,9 +514,9 @@ async fn csrf_rejects_missing_or_wrong_token_with_422_and_zero_logout_rails_cook
         .await
         .unwrap();
 
-    let expired_cookie = harness.state.rails_verifier.sign_session_cookie(
+    let expired_cookie = frank_mega::middleware::sign_session_id_cookie_value(
+        &harness.state.cookie_key,
         expired_sess.id,
-        Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)),
     );
     cutover_client.set_cookie("session_id", &expired_cookie);
     let exp_resp = cutover_client.get("/profile").await;

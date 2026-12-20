@@ -1,10 +1,8 @@
 use std::sync::{Mutex, PoisonError};
 
 use indexmap::IndexMap;
-use jiff::Timestamp;
-use pbkdf2::pbkdf2_hmac_array;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha512};
 use topcoat::{
     Result as TopcoatResult,
     context::{Cx, context, try_context},
@@ -36,19 +34,37 @@ use crate::{
 
 pub const EPHEMERAL_SESSION_COOKIE: &str = "_frank_mega_session";
 pub const PERSISTENT_SESSION_COOKIE: &str = "session_id";
-const TOPCOAT_COOKIE_KEY_SALT: &[u8] = b"topcoat private cookie";
-const TOPCOAT_COOKIE_KEY_ITERS: u32 = 65_536;
+const TOPCOAT_COOKIE_KEY_SALT: &[u8] = b"frankmega:topcoat-cookie-key:v1:";
 
-/// Derives a deterministic 64-byte `topcoat::cookie::Key` from `SECRET_KEY_BASE` using
-/// `PBKDF2-HMAC-SHA256` with domain-separated salt `"topcoat private cookie"` so encrypted
-/// `_frank_mega_session` cookies survive server restarts.
+/// Derives a deterministic 64-byte `topcoat::cookie::Key` from `SECRET_KEY_BASE` via SHA-512.
 pub fn derive_cookie_key(secret_key_base: &str) -> Key {
-    let derived = pbkdf2_hmac_array::<Sha256, 64>(
-        secret_key_base.as_bytes(),
-        TOPCOAT_COOKIE_KEY_SALT,
-        TOPCOAT_COOKIE_KEY_ITERS,
-    );
-    Key::from(&derived)
+    let mut hasher = Sha512::new();
+    hasher.update(TOPCOAT_COOKIE_KEY_SALT);
+    hasher.update(secret_key_base.as_bytes());
+    Key::from(&hasher.finalize())
+}
+
+/// Signs a `session_id` cookie value using Topcoat's `SignedJar` (used in tests and session creation).
+pub fn sign_session_id_cookie_value(cookie_key: &Key, session_id: i64) -> String {
+    let jar_cell = CookieJarCell::new();
+    let (parts, ()) = topcoat::router::request::Request::builder()
+        .uri("/")
+        .body(())
+        .expect("static request")
+        .into_parts();
+    let cx = Cx::new().with(parts).with(jar_cell);
+    cookies(&cx).signed(cookie_key).add(Cookie::new(
+        PERSISTENT_SESSION_COOKIE,
+        session_id.to_string(),
+    ));
+    let mut hdrs = topcoat::router::header::HeaderMap::new();
+    write_cookies(&cx, &mut hdrs);
+    hdrs.get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .and_then(|kv| kv.strip_prefix("session_id="))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Marker injected into `Cx` when a `POST` request carrying `_method=delete|patch|put` has already
@@ -203,42 +219,36 @@ impl Layer for SessionCsrfLayer {
 
             let expected_csrf = ephemeral.csrf_token.clone();
 
-            // 2. Resolve persistent Rails-signed `session_id` cookie
+            // 2. Resolve persistent Topcoat-signed `session_id` cookie
             let mut auth: Option<AuthenticatedSession> = None;
-            let raw_session_cookie = cookies(&cx)
+            let raw_session_present = cookies(&cx).get(PERSISTENT_SESSION_COOKIE).is_some();
+            if let Some(verified_cookie) = cookies(&cx)
+                .signed(&state.cookie_key)
                 .get(PERSISTENT_SESSION_COOKIE)
-                .map(|c| c.value().to_owned());
-
-            if let Some(raw_val) = raw_session_cookie {
-                match state
-                    .rails_verifier
-                    .verify_session_cookie(&raw_val, Timestamp::now())
-                {
-                    Ok(session_id) => {
-                        match sessions::authenticate_active_session(
-                            state.db.pool(),
-                            session_id,
-                            SqliteTimestamp::now(),
-                        )
-                        .await
-                        {
-                            Ok(Some(active)) => {
-                                auth = Some(active);
-                            }
-                            Ok(None) => {
-                                // Expired session or banned user (DB row already deleted by authenticate_active_session):
-                                // clear browser `session_id` cookie!
-                                remove_session_id_cookie(&cx, secure);
-                            }
-                            Err(e) => {
-                                tracing::error!("failed to query session {session_id}: {e}");
-                            }
+            {
+                if let Ok(session_id) = verified_cookie.value().parse::<i64>() {
+                    match sessions::authenticate_active_session(
+                        state.db.pool(),
+                        session_id,
+                        SqliteTimestamp::now(),
+                    )
+                    .await
+                    {
+                        Ok(Some(active)) => {
+                            auth = Some(active);
+                        }
+                        Ok(None) => {
+                            remove_session_id_cookie(&cx, secure);
+                        }
+                        Err(e) => {
+                            tracing::error!("failed to query session {session_id}: {e}");
                         }
                     }
-                    Err(_) => {
-                        remove_session_id_cookie(&cx, secure);
-                    }
+                } else {
+                    remove_session_id_cookie(&cx, secure);
                 }
+            } else if raw_session_present {
+                remove_session_id_cookie(&cx, secure);
             }
 
             // 3. CSRF & `_method` verification on non-safe HTTP methods
@@ -851,14 +861,10 @@ pub async fn start_new_session_for(cx: &Cx, user: &UserRow) -> TopcoatResult<Ses
     .await
     .map_err(|e| std::io::Error::other(format!("failed to create session: {e}")))?;
 
-    let signed_val = state
-        .rails_verifier
-        .sign_session_cookie(new_session.id, Some(new_session.expires_at.as_timestamp()));
-
     let secure = is_secure_cookie(cx);
     let lifetime_hours = i64::try_from(state.config.session_lifetime_hours).unwrap_or(720);
-    cookies(cx).add(
-        Cookie::build((PERSISTENT_SESSION_COOKIE, signed_val))
+    cookies(cx).signed(&state.cookie_key).add(
+        Cookie::build((PERSISTENT_SESSION_COOKIE, new_session.id.to_string()))
             .path("/")
             .http_only(true)
             .same_site(SameSite::Lax)

@@ -50,11 +50,9 @@ pub async fn passwords_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response>
     if let Ok(Some(user)) = users::find_by_email(state.db.pool(), email).await
         && let Ok(salt_tail) = password_salt_tail_10(&user.password_digest)
     {
-        let reset_tok = state.rails_verifier.generate_password_reset_token(
-            user.id,
-            salt_tail,
-            Timestamp::now(),
-        );
+        let reset_tok = state
+            .reset_tokens
+            .generate(user.id, salt_tail, Timestamp::now());
         let reset_url = format!("{}/passwords/{}/edit", request_meta(cx).base_url, reset_tok);
         let loc = topcoat::l10n::try_locale(cx)
             .cloned()
@@ -94,9 +92,7 @@ pub async fn passwords_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response>
     let state = context::<AppState>(cx);
     let raw_tok = token(cx).to_owned();
 
-    let Ok((user_id, expected_salt_tail)) = state
-        .rails_verifier
-        .verify_password_reset_token(&raw_tok, Timestamp::now())
+    let Ok((user_id, expected_salt_tail)) = state.reset_tokens.verify(&raw_tok, Timestamp::now())
     else {
         set_flash_alert(cx, resolve_plain(&t!(flash_passwords_invalid_token), cx));
         return Ok(found_redirect("/passwords/new"));
@@ -138,10 +134,8 @@ pub async fn passwords_update(cx: &Cx, form: UrlForm) -> TopcoatResult<Response>
 }
 
 async fn verify_active_reset_token(state: &AppState, raw_tok: &str) -> Option<users::UserRow> {
-    let (user_id, expected_salt_tail) = state
-        .rails_verifier
-        .verify_password_reset_token(raw_tok, Timestamp::now())
-        .ok()?;
+    let (user_id, expected_salt_tail) =
+        state.reset_tokens.verify(raw_tok, Timestamp::now()).ok()?;
     let user = users::find_by_id(state.db.pool(), user_id).await.ok()??;
     let actual_salt_tail = password_salt_tail_10(&user.password_digest).ok()?;
     if !constant_time_eq(actual_salt_tail.as_bytes(), expected_salt_tail.as_bytes()) {
