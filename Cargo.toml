@@ -69,7 +69,7 @@ humansize = "2.1"
 timeago = { version = "0.6", default-features = false, features = ["translations"] }
 deunicode = "1.6"
 woothee = "0.13"
-ipnet = "2"
+moka = { version = "0.12", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 thiserror = "2"

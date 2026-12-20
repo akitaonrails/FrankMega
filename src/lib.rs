@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use topcoat::{
     asset::RouterBuilderAssetExt,
-    router::{BodyLimit, OriginPolicy, Router},
+    router::{BodyLimit, OriginPolicy, Router, TrustedProxies},
 };
 
 use crate::{
@@ -151,6 +151,7 @@ pub fn build_router(state: AppState) -> Router {
     let topcoat_mailer = state.mailer.to_topcoat_mailer();
 
     let builder = Router::builder()
+        .trusted_proxies(TrustedProxies::new().networks(middleware::TRUSTED_PROXY_CIDRS))
         .with(BodyLimit::max(max_body))
         .with(origin_policy)
         .with(locale)

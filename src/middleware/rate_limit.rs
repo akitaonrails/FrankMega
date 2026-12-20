@@ -1,19 +1,18 @@
 use std::{
     collections::HashMap,
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{LazyLock, Mutex, PoisonError},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-use ipnet::IpNet;
+use moka::sync::Cache;
 use sha2::{Digest, Sha256};
 use topcoat::{
     context::{Cx, context, try_context},
     router::{
         Body, Layer, LayerFuture, Method, Next, Path, StatusCode, body_limit,
         header::{CONTENT_TYPE, HeaderValue},
-        request::{content_type, headers, method, remote_addr, uri},
+        request::{content_type, method, uri},
         response::Response,
         to_bytes,
     },
@@ -33,129 +32,40 @@ const LOGIN_FORM_PEEK_LIMIT: usize = 64 * 1024;
 const MAX_EMAIL_KEY_BYTES: usize = 254;
 const MAX_COUNTER_BUCKETS: usize = 32_768;
 
-static TRUSTED_PROXY_NETS: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
-    let cidrs = [
-        // Local / Private / Link-local / ULA (ActionDispatch::RemoteIp::TRUSTED_PROXIES)
-        "127.0.0.0/8",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
-        "::1/128",
-        "fc00::/7",
-        "fe80::/10",
-        // Cloudflare 15 IPv4 CIDRs (config/initializers/cloudflare.rb)
-        "173.245.48.0/20",
-        "103.21.244.0/22",
-        "103.22.200.0/22",
-        "103.31.4.0/22",
-        "141.101.64.0/18",
-        "108.162.192.0/18",
-        "190.93.240.0/20",
-        "188.114.96.0/20",
-        "197.234.240.0/22",
-        "198.41.128.0/17",
-        "162.158.0.0/15",
-        "104.16.0.0/13",
-        "104.24.0.0/14",
-        "172.64.0.0/13",
-        "131.0.72.0/22",
-        // Cloudflare 7 IPv6 CIDRs (config/initializers/cloudflare.rb)
-        "2400:cb00::/32",
-        "2606:4700::/32",
-        "2803:f800::/32",
-        "2405:b500::/32",
-        "2405:8100::/32",
-        "2a06:98c0::/29",
-        "2c0f:f248::/32",
-    ];
-
-    cidrs
-        .into_iter()
-        .map(|c| c.parse::<IpNet>().expect("valid static CIDR"))
-        .collect()
-});
-
-pub fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
-    let canonical = canonical_ip(ip);
-    TRUSTED_PROXY_NETS
-        .iter()
-        .any(|net| net.contains(&canonical))
-}
-
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    ip.to_canonical()
-}
-
-/// Extracts the real client IP address trusting only loopback/RFC1918/ULA + Cloudflare proxy CIDRs.
-/// Walks `X-Forwarded-For` right-to-left (or falls back to `CF-Connecting-IP`) when the direct
-/// TCP peer is a trusted proxy (or `None` during in-process `Router::handle` tests).
-pub fn extract_client_ip(cx: &Cx) -> IpAddr {
-    let peer = remote_addr(cx).map(|sa| canonical_ip(sa.ip()));
-    let peer_is_trusted = peer.is_none_or(is_trusted_proxy_ip);
-
-    if !peer_is_trusted {
-        return peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    }
-
-    let req_headers = headers(cx);
-
-    // 1. Walk X-Forwarded-For right-to-left, stripping trusted proxies.
-    //    Split raw header bytes on `b','` prior to UTF-8 decoding so a non-ASCII byte in an
-    //    attacker-supplied prefix segment cannot invalidate proxy-appended segments.
-    let mut parsed_chain: Vec<IpAddr> = Vec::new();
-    for header_val in req_headers.get_all("x-forwarded-for") {
-        for raw_part in header_val.as_bytes().split(|&b| b == b',') {
-            if let Ok(part_str) = std::str::from_utf8(raw_part)
-                && let Some(ip) = parse_forwarded_ip(part_str)
-            {
-                parsed_chain.push(canonical_ip(ip));
-            }
-        }
-    }
-
-    if !parsed_chain.is_empty() {
-        for &candidate in parsed_chain.iter().rev() {
-            if !is_trusted_proxy_ip(candidate) {
-                return candidate;
-            }
-        }
-        // If every address in the chain is a trusted proxy (e.g. LAN homelab client),
-        // return the leftmost address.
-        return parsed_chain[0];
-    }
-
-    // 2. CF-Connecting-IP when peer is trusted
-    if let Some(cf_ip) = req_headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_forwarded_ip)
-    {
-        return canonical_ip(cf_ip);
-    }
-
-    peer.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-}
-
-fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return Some(sa.ip());
-    }
-    // Handle bracketed IPv6 without port `[2001:db8::1]`
-    if let Some(inside) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-        && let Ok(ip) = inside.parse::<IpAddr>()
-    {
-        return Some(ip);
-    }
-    None
-}
+/// Trusted reverse-proxy CIDRs passed to Topcoat's built-in `TrustedProxies`
+/// (loopback/RFC1918/ULA + Cloudflare's 15 IPv4 and 7 IPv6 edge ranges).
+pub const TRUSTED_PROXY_CIDRS: &[&str] = &[
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
 
 fn login_email_bucket_key(email: &str) -> String {
     if email.len() <= MAX_EMAIL_KEY_BYTES {
@@ -255,85 +165,62 @@ impl CounterStore {
     }
 }
 
-/// Shared in-memory Ban cache + `Rack::Attack` & controller rate-limit buckets.
-#[derive(Debug, Default)]
+/// Shared `moka`-backed Ban cache + rate-limit buckets.
+#[derive(Debug)]
 pub struct RateLimitState {
-    ban_cache: Mutex<HashMap<String, (bool, Instant)>>,
+    ban_cache: Cache<String, bool>,
     counters: Mutex<CounterStore>,
+}
+
+impl Default for RateLimitState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RateLimitState {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            ban_cache: Cache::builder()
+                .max_capacity(4096)
+                .time_to_live(BAN_CACHE_TTL)
+                .build(),
+            counters: Mutex::new(CounterStore::default()),
+        }
     }
 
     pub fn invalidate_ban_cache(&self, ip_address: &str) {
-        let mut cache = self
-            .ban_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.remove(ip_address.trim());
+        self.ban_cache.invalidate(ip_address.trim());
     }
 
-    /// Records a ban that was just written to the database. Overwriting (rather than removing)
-    /// the entry means requests stop being served from a stale "not banned" verdict at once.
+    /// Records a ban that was just written to the database so subsequent requests block immediately.
     pub fn mark_ip_banned(&self, ip_address: &str) {
-        let mut cache = self
-            .ban_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.insert(ip_address.trim().to_owned(), (true, Instant::now()));
+        self.ban_cache.insert(ip_address.trim().to_owned(), true);
     }
 
     pub fn clear_ban_cache(&self) {
-        let mut cache = self
-            .ban_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.clear();
+        self.ban_cache.invalidate_all();
     }
 
     pub async fn is_ip_banned(&self, state: &AppState, ip_address: &str) -> bool {
         if !state.config.enable_banning {
             return false;
         }
-
         let ip = ip_address.trim();
         if ip.is_empty() {
             return false;
         }
-
-        let now_inst = Instant::now();
-        {
-            let cache = self
-                .ban_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(&(banned, cached_at)) = cache.get(ip)
-                && now_inst.saturating_duration_since(cached_at) < BAN_CACHE_TTL
-            {
-                return banned;
-            }
+        if let Some(cached) = self.ban_cache.get(ip) {
+            return cached;
         }
 
         let banned = bans::is_ip_banned(state.db.pool(), ip, SqliteTimestamp::now())
             .await
             .unwrap_or(false);
-
-        let mut cache = self
-            .ban_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // A ban marked while this lookup was in flight is newer than the database read: keep it.
-        if let Some(&(true, marked_at)) = cache.get(ip)
-            && marked_at >= now_inst
-        {
+        if self.ban_cache.get(ip) == Some(true) {
             return true;
         }
-        if cache.len() >= 4096 {
-            cache.retain(|_, (_, ts)| now_inst.saturating_duration_since(*ts) < BAN_CACHE_TTL);
-        }
-        cache.insert(ip.to_owned(), (banned, now_inst));
+        self.ban_cache.insert(ip.to_owned(), banned);
         banned
     }
 
@@ -610,32 +497,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_cloudflare_and_rfc1918_trusted_proxies_and_rejects_public_ips() {
-        assert!(is_trusted_proxy_ip("127.0.0.1".parse().unwrap()));
-        assert!(is_trusted_proxy_ip("192.168.0.90".parse().unwrap()));
-        assert!(is_trusted_proxy_ip("172.64.0.10".parse().unwrap())); // Cloudflare IPv4
-        assert!(is_trusted_proxy_ip("104.16.123.45".parse().unwrap())); // Cloudflare IPv4
-        assert!(is_trusted_proxy_ip("2606:4700::1".parse().unwrap())); // Cloudflare IPv6
-
-        assert!(!is_trusted_proxy_ip("203.0.113.42".parse().unwrap()));
-        assert!(!is_trusted_proxy_ip("8.8.8.8".parse().unwrap()));
-        assert!(!is_trusted_proxy_ip("2001:db8::42".parse().unwrap()));
-    }
-
-    #[test]
-    fn parses_ipv4_and_ipv6_with_ports_and_hashes_oversized_email_keys() {
-        assert_eq!(
-            parse_forwarded_ip("203.0.113.42:54321"),
-            Some("203.0.113.42".parse().unwrap())
-        );
-        assert_eq!(
-            parse_forwarded_ip("[2001:db8::1]:8443"),
-            Some("2001:db8::1".parse().unwrap())
-        );
-        assert_eq!(
-            parse_forwarded_ip("[2001:db8::1]"),
-            Some("2001:db8::1".parse().unwrap())
-        );
+    fn hashes_oversized_email_keys_and_validates_trusted_proxy_cidrs() {
+        let _ = topcoat::router::TrustedProxies::new().networks(TRUSTED_PROXY_CIDRS);
 
         let short_key = login_email_bucket_key("alice@example.com");
         assert_eq!(short_key, "rack:logins/email:alice@example.com");

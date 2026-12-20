@@ -7,7 +7,7 @@ pub mod session_csrf;
 
 pub use browser_gate::BrowserGateLayer;
 pub use host_and_ssl::{HostAndSslLayer, RequestMeta, request_meta};
-pub use rate_limit::{RateLimitLayer, RateLimitState, extract_client_ip};
+pub use rate_limit::{RateLimitLayer, RateLimitState, TRUSTED_PROXY_CIDRS};
 pub use redacted_log::{HEALTH_UP_HTML, RedactedLogLayer, redact_capability_path};
 pub use security_headers::{CspNonce, SecurityHeadersLayer, csp_nonce};
 pub use session_csrf::{

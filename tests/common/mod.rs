@@ -58,7 +58,7 @@ impl TestHarness {
             router: &self.router,
             host: self.state.config.host.clone(),
             client_ip: ip.to_owned(),
-            remote_addr: None,
+            remote_addr: Some(SocketAddr::from(([127, 0, 0, 1], 12345))),
             user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_owned(),
             cookies: BTreeMap::new(),
             extra_headers: Vec::new(),

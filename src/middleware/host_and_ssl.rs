@@ -3,12 +3,12 @@ use topcoat::{
     router::{
         Body, Layer, LayerFuture, Next, Path, StatusCode,
         header::{CONTENT_TYPE, HOST, HeaderValue},
-        request::{headers, uri},
+        request::{client_ip, headers, remote_addr, uri},
         response::Response,
     },
 };
 
-use crate::{AppState, middleware::rate_limit::extract_client_ip};
+use crate::AppState;
 
 #[derive(Debug, Clone)]
 pub struct RequestMeta {
@@ -90,10 +90,9 @@ impl Layer for HostAndSslLayer {
                 state.config.env.is_production(),
             );
             let base_url = format!("{effective_scheme}://{host_header}");
-            let client_ip = extract_client_ip(cx).to_string();
-
+            let resolved_ip = resolve_client_ip(cx);
             let meta = RequestMeta {
-                client_ip,
+                client_ip: resolved_ip,
                 effective_scheme,
                 host_header,
                 base_url,
@@ -103,6 +102,25 @@ impl Layer for HostAndSslLayer {
             next.run(&cx, body).await
         })
     }
+}
+
+fn resolve_client_ip(cx: &Cx) -> String {
+    let resolved = client_ip(cx);
+    let peer = remote_addr(cx).map(|sa| sa.ip().to_canonical());
+    // When `cloudflared` connects from a trusted proxy without `X-Forwarded-For`,
+    // `client_ip(cx)` equals `peer`; accept `CF-Connecting-IP` in that case.
+    if resolved == peer
+        && let Some(cf_ip) = headers(cx)
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return cf_ip.to_canonical().to_string();
+    }
+    resolved.map_or_else(
+        || "127.0.0.1".to_owned(),
+        |ip| ip.to_canonical().to_string(),
+    )
 }
 
 fn forbidden_host_response() -> Response {
