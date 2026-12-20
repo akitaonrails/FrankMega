@@ -8,7 +8,7 @@ pub mod timestamp;
 pub mod users;
 pub mod webauthn_credentials;
 
-use std::{ops::Deref, path::Path, str::FromStr, time::Duration};
+use std::{ops::Deref, path::Path, time::Duration};
 
 use sqlx::{
     Sqlite, SqliteConnection, SqlitePool, Transaction,
@@ -49,22 +49,6 @@ impl DbPool {
             .await?;
 
         schema::bootstrap_schema_and_seeds(&pool, env_name).await?;
-        Ok(Self { pool })
-    }
-
-    /// Creates an isolated in-memory SQLite pool with the 7-table schema and 33 MIME seeds.
-    pub async fn connect_in_memory() -> AppResult<Self> {
-        let opts = apply_pragmas(SqliteConnectOptions::from_str("sqlite::memory:")?);
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .min_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(opts)
-            .await?;
-
-        schema::bootstrap_schema_and_seeds(&pool, "test").await?;
         Ok(Self { pool })
     }
 
@@ -160,17 +144,16 @@ mod tests {
             .iter()
             .find(|m| m.mime_type == "application/pdf")
             .unwrap();
-        allowed_mime_types::set_enabled(db.pool(), pdf.id, false)
+        sqlx::query(r#"UPDATE "allowed_mime_types" SET "enabled" = 0 WHERE "id" = ?"#)
+            .bind(pdf.id)
+            .execute(db.pool())
             .await
             .unwrap();
         schema::bootstrap_schema_and_seeds(db.pool(), "production")
             .await
             .unwrap();
-        assert!(
-            !allowed_mime_types::is_enabled(db.pool(), "application/pdf")
-                .await
-                .unwrap()
-        );
+        let enabled = allowed_mime_types::enabled_types(db.pool()).await.unwrap();
+        assert!(!enabled.iter().any(|m| m == "application/pdf"));
     }
 
     #[tokio::test]

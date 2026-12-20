@@ -19,6 +19,9 @@ pub const PREVIEWABLE_IMAGE_TYPES: &[&str] = &[
 pub const PREVIEWABLE_VIDEO_TYPES: &[&str] = &["video/mp4", "video/webm"];
 pub const PREVIEWABLE_AUDIO_TYPES: &[&str] = &["audio/mpeg", "audio/ogg"];
 
+const FILE_COLS: &str = r#""id", "user_id", "download_hash", "original_filename", "storage_key", "content_type", "file_size", "max_downloads", "download_count", "ttl_hours", "expires_at", "created_at", "updated_at""#;
+const FILE_WITH_OWNER_BASE: &str = r#"SELECT sf."id", sf."user_id", u."email_address" AS "owner_email", u."banned" AS "owner_banned", sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type", sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours", sf."expires_at", sf."created_at", sf."updated_at" FROM "shared_files" sf INNER JOIN "users" u ON u."id" = sf."user_id""#;
+
 #[derive(Debug, Clone, FromRow)]
 pub struct SharedFileRow {
     pub id: i64,
@@ -85,10 +88,6 @@ impl SharedFileRow {
         self.expires_at <= now
     }
 
-    pub fn is_exhausted(&self) -> bool {
-        self.download_count >= self.max_downloads
-    }
-
     pub fn downloads_remaining(&self) -> i64 {
         (self.max_downloads - self.download_count).max(0)
     }
@@ -107,10 +106,6 @@ impl SharedFileRow {
 
     pub fn is_previewable(&self) -> bool {
         self.is_image() || self.is_video() || self.is_audio()
-    }
-
-    pub fn download_url_path(&self) -> String {
-        format!("/d/{}", self.download_hash)
     }
 }
 
@@ -426,15 +421,11 @@ pub async fn create_with_blob(
 
     let shared_file_id = done.last_insert_rowid();
 
-    let created = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
-                  "file_size", "max_downloads", "download_count", "ttl_hours",
-                  "expires_at", "created_at", "updated_at"
-           FROM "shared_files" WHERE "id" = ?"#,
-    )
-    .bind(shared_file_id)
-    .fetch_one(tx.conn())
-    .await?;
+    let select_sql = format!(r#"SELECT {FILE_COLS} FROM "shared_files" WHERE "id" = ?"#);
+    let created = sqlx::query_as::<_, SharedFileRow>(sqlx::AssertSqlSafe(select_sql))
+        .bind(shared_file_id)
+        .fetch_one(tx.conn())
+        .await?;
 
     tx.commit().await?;
     Ok(created)
@@ -461,16 +452,11 @@ pub async fn increment_download(
 }
 
 pub async fn find_by_id(pool: &SqlitePool, id: i64) -> AppResult<Option<SharedFileRow>> {
-    let row = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
-                  "file_size", "max_downloads", "download_count", "ttl_hours",
-                  "expires_at", "created_at", "updated_at"
-           FROM "shared_files" WHERE "id" = ?"#,
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let sql = format!(r#"SELECT {FILE_COLS} FROM "shared_files" WHERE "id" = ?"#);
+    Ok(sqlx::query_as::<_, SharedFileRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn find_by_id_for_user(
@@ -478,59 +464,38 @@ pub async fn find_by_id_for_user(
     id: i64,
     user_id: i64,
 ) -> AppResult<Option<SharedFileRow>> {
-    let row = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
-                  "file_size", "max_downloads", "download_count", "ttl_hours",
-                  "expires_at", "created_at", "updated_at"
-           FROM "shared_files" WHERE "id" = ? AND "user_id" = ?"#,
-    )
-    .bind(id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let sql = format!(r#"SELECT {FILE_COLS} FROM "shared_files" WHERE "id" = ? AND "user_id" = ?"#);
+    Ok(sqlx::query_as::<_, SharedFileRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn find_by_download_hash_with_owner(
     pool: &SqlitePool,
     download_hash: &str,
 ) -> AppResult<Option<SharedFileWithOwner>> {
-    let row = sqlx::query_as::<_, SharedFileWithOwner>(
-        r#"SELECT sf."id", sf."user_id",
-                  u."email_address" AS "owner_email",
-                  u."banned" AS "owner_banned",
-                  sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type",
-                  sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours",
-                  sf."expires_at", sf."created_at", sf."updated_at"
-           FROM "shared_files" sf
-           INNER JOIN "users" u ON u."id" = sf."user_id"
-           WHERE sf."download_hash" = ?"#,
+    let sql = format!(r#"{FILE_WITH_OWNER_BASE} WHERE sf."download_hash" = ?"#);
+    Ok(
+        sqlx::query_as::<_, SharedFileWithOwner>(sqlx::AssertSqlSafe(sql))
+            .bind(download_hash)
+            .fetch_optional(pool)
+            .await?,
     )
-    .bind(download_hash)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
 }
 
 pub async fn find_by_id_with_owner(
     pool: &SqlitePool,
     id: i64,
 ) -> AppResult<Option<SharedFileWithOwner>> {
-    let row = sqlx::query_as::<_, SharedFileWithOwner>(
-        r#"SELECT sf."id", sf."user_id",
-                  u."email_address" AS "owner_email",
-                  u."banned" AS "owner_banned",
-                  sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type",
-                  sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours",
-                  sf."expires_at", sf."created_at", sf."updated_at"
-           FROM "shared_files" sf
-           INNER JOIN "users" u ON u."id" = sf."user_id"
-           WHERE sf."id" = ?"#,
+    let sql = format!(r#"{FILE_WITH_OWNER_BASE} WHERE sf."id" = ?"#);
+    Ok(
+        sqlx::query_as::<_, SharedFileWithOwner>(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
     )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
 }
 
 pub async fn list_active_for_user(
@@ -538,19 +503,14 @@ pub async fn list_active_for_user(
     user_id: i64,
     now: SqliteTimestamp,
 ) -> AppResult<Vec<SharedFileRow>> {
-    let rows = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
-                  "file_size", "max_downloads", "download_count", "ttl_hours",
-                  "expires_at", "created_at", "updated_at"
-           FROM "shared_files"
-           WHERE "user_id" = ? AND "expires_at" > ? AND "download_count" < "max_downloads"
-           ORDER BY "created_at" DESC"#,
-    )
-    .bind(user_id)
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let sql = format!(
+        r#"SELECT {FILE_COLS} FROM "shared_files" WHERE "user_id" = ? AND "expires_at" > ? AND "download_count" < "max_downloads" ORDER BY "created_at" DESC"#
+    );
+    Ok(sqlx::query_as::<_, SharedFileRow>(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .bind(now)
+        .fetch_all(pool)
+        .await?)
 }
 
 pub async fn list_inactive_for_user(
@@ -558,51 +518,33 @@ pub async fn list_inactive_for_user(
     user_id: i64,
     now: SqliteTimestamp,
 ) -> AppResult<Vec<SharedFileRow>> {
-    let rows = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
-                  "file_size", "max_downloads", "download_count", "ttl_hours",
-                  "expires_at", "created_at", "updated_at"
-           FROM "shared_files"
-           WHERE "user_id" = ? AND ("expires_at" <= ? OR "download_count" >= "max_downloads")
-           ORDER BY "created_at" DESC"#,
-    )
-    .bind(user_id)
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let sql = format!(
+        r#"SELECT {FILE_COLS} FROM "shared_files" WHERE "user_id" = ? AND ("expires_at" <= ? OR "download_count" >= "max_downloads") ORDER BY "created_at" DESC"#
+    );
+    Ok(sqlx::query_as::<_, SharedFileRow>(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .bind(now)
+        .fetch_all(pool)
+        .await?)
 }
 
 pub async fn list_all_for_user(pool: &SqlitePool, user_id: i64) -> AppResult<Vec<SharedFileRow>> {
-    let rows = sqlx::query_as::<_, SharedFileRow>(
-        r#"SELECT "id", "user_id", "download_hash", "original_filename", "storage_key", "content_type",
-                  "file_size", "max_downloads", "download_count", "ttl_hours",
-                  "expires_at", "created_at", "updated_at"
-           FROM "shared_files"
-           WHERE "user_id" = ?
-           ORDER BY "created_at" DESC"#,
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
+    let sql = format!(
+        r#"SELECT {FILE_COLS} FROM "shared_files" WHERE "user_id" = ? ORDER BY "created_at" DESC"#
+    );
+    Ok(sqlx::query_as::<_, SharedFileRow>(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?)
 }
 
 pub async fn list_all_with_owner(pool: &SqlitePool) -> AppResult<Vec<SharedFileWithOwner>> {
-    let rows = sqlx::query_as::<_, SharedFileWithOwner>(
-        r#"SELECT sf."id", sf."user_id",
-                  u."email_address" AS "owner_email",
-                  u."banned" AS "owner_banned",
-                  sf."download_hash", sf."original_filename", sf."storage_key", sf."content_type",
-                  sf."file_size", sf."max_downloads", sf."download_count", sf."ttl_hours",
-                  sf."expires_at", sf."created_at", sf."updated_at"
-           FROM "shared_files" sf
-           INNER JOIN "users" u ON u."id" = sf."user_id"
-           ORDER BY sf."created_at" DESC"#,
+    let sql = format!(r#"{FILE_WITH_OWNER_BASE} ORDER BY sf."created_at" DESC"#);
+    Ok(
+        sqlx::query_as::<_, SharedFileWithOwner>(sqlx::AssertSqlSafe(sql))
+            .fetch_all(pool)
+            .await?,
     )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
 }
 
 /// Deletes the `shared_files` row inside `BEGIN IMMEDIATE` and unlinks the sharded file on disk.

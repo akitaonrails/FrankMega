@@ -158,14 +158,6 @@ pub async fn delete_by_token_hash(pool: &SqlitePool, token_hash: &str) -> AppRes
     Ok(res.rows_affected())
 }
 
-pub async fn delete_all_for_user(pool: &SqlitePool, user_id: i64) -> AppResult<u64> {
-    let res = sqlx::query(r#"DELETE FROM "sessions" WHERE "user_id" = ?"#)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected())
-}
-
 pub async fn delete_other_sessions_for_user(
     pool: &SqlitePool,
     user_id: i64,

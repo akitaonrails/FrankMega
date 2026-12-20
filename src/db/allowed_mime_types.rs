@@ -104,17 +104,6 @@ pub async fn enabled_types(pool: &SqlitePool) -> AppResult<Vec<String>> {
     Ok(rows.into_iter().map(|(m,)| m).collect())
 }
 
-pub async fn is_enabled(pool: &SqlitePool, mime_type: &str) -> AppResult<bool> {
-    let normalized = mime_type.trim();
-    let exists: Option<(i64,)> = sqlx::query_as(
-        r#"SELECT "id" FROM "allowed_mime_types" WHERE "mime_type" = ? AND "enabled" = 1 LIMIT 1"#,
-    )
-    .bind(normalized)
-    .fetch_optional(pool)
-    .await?;
-    Ok(exists.is_some())
-}
-
 pub async fn find_by_id(pool: &SqlitePool, id: i64) -> AppResult<Option<AllowedMimeTypeRow>> {
     let row = sqlx::query_as::<_, AllowedMimeTypeRow>(
         r#"SELECT "id", "mime_type", "description", "enabled", "created_at", "updated_at"
@@ -166,19 +155,6 @@ pub async fn create(
     find_by_id(pool, id)
         .await?
         .ok_or_else(|| AppError::NotFound("created allowed_mime_type missing".to_owned()))
-}
-
-pub async fn set_enabled(pool: &SqlitePool, id: i64, enabled: bool) -> AppResult<bool> {
-    let now = SqliteTimestamp::now();
-    let res = sqlx::query(
-        r#"UPDATE "allowed_mime_types" SET "enabled" = ?, "updated_at" = ? WHERE "id" = ?"#,
-    )
-    .bind(enabled)
-    .bind(now)
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() == 1)
 }
 
 pub async fn delete(pool: &SqlitePool, id: i64) -> AppResult<bool> {

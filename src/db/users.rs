@@ -15,6 +15,8 @@ use crate::{
     services::storage_disk,
 };
 
+const USER_COLS: &str = r#""id", "email_address", "password_digest", "role", "banned", "banned_at", "otp_required", "otp_secret", "last_otp_at", "disk_quota_bytes", "terms_accepted_at", "created_at", "updated_at""#;
+
 #[derive(Debug, Clone, FromRow)]
 pub struct UserRow {
     pub id: i64,
@@ -58,11 +60,6 @@ impl UserRow {
         self.disk_quota_bytes
             .and_then(|q| u64::try_from(q).ok())
             .unwrap_or(default_quota_bytes)
-    }
-
-    pub fn storage_remaining(&self, storage_used: u64, default_quota_bytes: u64) -> u64 {
-        self.effective_disk_quota(default_quota_bytes)
-            .saturating_sub(storage_used)
     }
 
     pub fn can_upload(
@@ -120,30 +117,19 @@ pub async fn is_sole_admin(pool: &SqlitePool, user: &UserRow) -> AppResult<bool>
 }
 
 pub async fn find_by_id(pool: &SqlitePool, id: i64) -> AppResult<Option<UserRow>> {
-    let row = sqlx::query_as::<_, UserRow>(
-        r#"SELECT "id", "email_address", "password_digest", "role", "banned", "banned_at",
-                  "otp_required", "otp_secret", "last_otp_at", "disk_quota_bytes",
-                  "terms_accepted_at", "created_at", "updated_at"
-           FROM "users" WHERE "id" = ?"#,
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let sql = format!(r#"SELECT {USER_COLS} FROM "users" WHERE "id" = ?"#);
+    Ok(sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn find_by_email(pool: &SqlitePool, email_address: &str) -> AppResult<Option<UserRow>> {
-    let normalized = normalize_email(email_address);
-    let row = sqlx::query_as::<_, UserRow>(
-        r#"SELECT "id", "email_address", "password_digest", "role", "banned", "banned_at",
-                  "otp_required", "otp_secret", "last_otp_at", "disk_quota_bytes",
-                  "terms_accepted_at", "created_at", "updated_at"
-           FROM "users" WHERE "email_address" = ?"#,
-    )
-    .bind(normalized)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let sql = format!(r#"SELECT {USER_COLS} FROM "users" WHERE "email_address" = ?"#);
+    Ok(sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql))
+        .bind(normalize_email(email_address))
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn storage_used(pool: &SqlitePool, user_id: i64) -> AppResult<u64> {
@@ -196,15 +182,11 @@ pub async fn create_first_admin(
     .execute(tx.conn())
     .await?;
 
-    let created = sqlx::query_as::<_, UserRow>(
-        r#"SELECT "id", "email_address", "password_digest", "role", "banned", "banned_at",
-                  "otp_required", "otp_secret", "last_otp_at", "disk_quota_bytes",
-                  "terms_accepted_at", "created_at", "updated_at"
-           FROM "users" WHERE "id" = ?"#,
-    )
-    .bind(done.last_insert_rowid())
-    .fetch_one(tx.conn())
-    .await?;
+    let select_sql = format!(r#"SELECT {USER_COLS} FROM "users" WHERE "id" = ?"#);
+    let created = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(select_sql))
+        .bind(done.last_insert_rowid())
+        .fetch_one(tx.conn())
+        .await?;
 
     tx.commit().await?;
     Ok(created)
@@ -262,15 +244,11 @@ pub async fn register_with_invitation(
 
     invitations::redeem_in_tx(tx.conn(), invitation_code, user_id, now).await?;
 
-    let created = sqlx::query_as::<_, UserRow>(
-        r#"SELECT "id", "email_address", "password_digest", "role", "banned", "banned_at",
-                  "otp_required", "otp_secret", "last_otp_at", "disk_quota_bytes",
-                  "terms_accepted_at", "created_at", "updated_at"
-           FROM "users" WHERE "id" = ?"#,
-    )
-    .bind(user_id)
-    .fetch_one(tx.conn())
-    .await?;
+    let select_sql = format!(r#"SELECT {USER_COLS} FROM "users" WHERE "id" = ?"#);
+    let created = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(select_sql))
+        .bind(user_id)
+        .fetch_one(tx.conn())
+        .await?;
 
     tx.commit().await?;
     Ok(created)
@@ -494,15 +472,11 @@ pub async fn update_admin_fields(
         };
     }
 
-    let updated = sqlx::query_as::<_, UserRow>(
-        r#"SELECT "id", "email_address", "password_digest", "role", "banned", "banned_at",
-                  "otp_required", "otp_secret", "last_otp_at", "disk_quota_bytes",
-                  "terms_accepted_at", "created_at", "updated_at"
-           FROM "users" WHERE "id" = ?"#,
-    )
-    .bind(user_id)
-    .fetch_one(tx.conn())
-    .await?;
+    let select_sql = format!(r#"SELECT {USER_COLS} FROM "users" WHERE "id" = ?"#);
+    let updated = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(select_sql))
+        .bind(user_id)
+        .fetch_one(tx.conn())
+        .await?;
 
     tx.commit().await?;
     Ok(updated)

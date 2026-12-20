@@ -6,6 +6,8 @@ use crate::{
     error::{AppError, AppResult},
 };
 
+const INV_COLS: &str = r#""id", "code", "created_by_id", "used_by_id", "used_at", "expires_at", "created_at", "updated_at""#;
+
 #[derive(Debug, Clone, FromRow)]
 pub struct InvitationRow {
     pub id: i64,
@@ -34,24 +36,6 @@ pub struct InvitationWithUsedBy {
 impl InvitationRow {
     pub fn is_pending(&self, now: SqliteTimestamp) -> bool {
         self.used_by_id.is_none() && self.expires_at > now
-    }
-
-    pub fn is_used(&self) -> bool {
-        self.used_by_id.is_some()
-    }
-
-    pub fn is_expired(&self, now: SqliteTimestamp) -> bool {
-        self.used_by_id.is_none() && self.expires_at <= now
-    }
-
-    pub fn status(&self, now: SqliteTimestamp) -> &'static str {
-        if self.is_used() {
-            "used"
-        } else if self.is_expired(now) {
-            "expired"
-        } else {
-            "pending"
-        }
     }
 }
 
@@ -94,25 +78,19 @@ pub async fn create(
 }
 
 pub async fn find_by_id(pool: &SqlitePool, id: i64) -> AppResult<Option<InvitationRow>> {
-    let row = sqlx::query_as::<_, InvitationRow>(
-        r#"SELECT "id", "code", "created_by_id", "used_by_id", "used_at", "expires_at", "created_at", "updated_at"
-           FROM "invitations" WHERE "id" = ?"#,
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let sql = format!(r#"SELECT {INV_COLS} FROM "invitations" WHERE "id" = ?"#);
+    Ok(sqlx::query_as::<_, InvitationRow>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn find_by_code(pool: &SqlitePool, code: &str) -> AppResult<Option<InvitationRow>> {
-    let row = sqlx::query_as::<_, InvitationRow>(
-        r#"SELECT "id", "code", "created_by_id", "used_by_id", "used_at", "expires_at", "created_at", "updated_at"
-           FROM "invitations" WHERE "code" = ?"#,
-    )
-    .bind(code)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
+    let sql = format!(r#"SELECT {INV_COLS} FROM "invitations" WHERE "code" = ?"#);
+    Ok(sqlx::query_as::<_, InvitationRow>(sqlx::AssertSqlSafe(sql))
+        .bind(code)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn redeem_in_tx(
@@ -140,15 +118,11 @@ pub async fn redeem_in_tx(
         ));
     }
 
-    let updated = sqlx::query_as::<_, InvitationRow>(
-        r#"SELECT "id", "code", "created_by_id", "used_by_id", "used_at", "expires_at", "created_at", "updated_at"
-           FROM "invitations" WHERE "code" = ?"#,
-    )
-    .bind(code)
-    .fetch_one(&mut *conn)
-    .await?;
-
-    Ok(updated)
+    let sql = format!(r#"SELECT {INV_COLS} FROM "invitations" WHERE "code" = ?"#);
+    Ok(sqlx::query_as::<_, InvitationRow>(sqlx::AssertSqlSafe(sql))
+        .bind(code)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 pub async fn list_all_with_used_by(pool: &SqlitePool) -> AppResult<Vec<InvitationWithUsedBy>> {

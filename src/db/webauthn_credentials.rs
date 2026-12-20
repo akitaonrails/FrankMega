@@ -5,6 +5,8 @@ use crate::{
     error::{AppError, AppResult},
 };
 
+const CRED_COLS: &str = r#""id", "user_id", "external_id", "public_key", "nickname", "sign_count", "created_at", "updated_at""#;
+
 #[derive(Debug, Clone, FromRow)]
 pub struct WebauthnCredentialRow {
     pub id: i64,
@@ -66,30 +68,26 @@ pub async fn create(
         Err(e) => return Err(AppError::Database(e)),
     };
 
-    let row = sqlx::query_as::<_, WebauthnCredentialRow>(
-        r#"SELECT "id", "user_id", "external_id", "public_key", "nickname", "sign_count", "created_at", "updated_at"
-           FROM "webauthn_credentials" WHERE "id" = ?"#,
+    let sql = format!(r#"SELECT {CRED_COLS} FROM "webauthn_credentials" WHERE "id" = ?"#);
+    Ok(
+        sqlx::query_as::<_, WebauthnCredentialRow>(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(id)
-    .fetch_one(pool)
-    .await?;
-
-    Ok(row)
 }
 
 pub async fn find_by_external_id(
     pool: &SqlitePool,
     external_id: &str,
 ) -> AppResult<Option<WebauthnCredentialRow>> {
-    let row = sqlx::query_as::<_, WebauthnCredentialRow>(
-        r#"SELECT "id", "user_id", "external_id", "public_key", "nickname", "sign_count", "created_at", "updated_at"
-           FROM "webauthn_credentials"
-           WHERE "external_id" = ?"#,
+    let sql = format!(r#"SELECT {CRED_COLS} FROM "webauthn_credentials" WHERE "external_id" = ?"#);
+    Ok(
+        sqlx::query_as::<_, WebauthnCredentialRow>(sqlx::AssertSqlSafe(sql))
+            .bind(external_id)
+            .fetch_optional(pool)
+            .await?,
     )
-    .bind(external_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
 }
 
 pub async fn find_by_id_for_user(
@@ -97,32 +95,31 @@ pub async fn find_by_id_for_user(
     id: i64,
     user_id: i64,
 ) -> AppResult<Option<WebauthnCredentialRow>> {
-    let row = sqlx::query_as::<_, WebauthnCredentialRow>(
-        r#"SELECT "id", "user_id", "external_id", "public_key", "nickname", "sign_count", "created_at", "updated_at"
-           FROM "webauthn_credentials"
-           WHERE "id" = ? AND "user_id" = ?"#,
+    let sql = format!(
+        r#"SELECT {CRED_COLS} FROM "webauthn_credentials" WHERE "id" = ? AND "user_id" = ?"#
+    );
+    Ok(
+        sqlx::query_as::<_, WebauthnCredentialRow>(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?,
     )
-    .bind(id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row)
 }
 
 pub async fn list_for_user(
     pool: &SqlitePool,
     user_id: i64,
 ) -> AppResult<Vec<WebauthnCredentialRow>> {
-    let rows = sqlx::query_as::<_, WebauthnCredentialRow>(
-        r#"SELECT "id", "user_id", "external_id", "public_key", "nickname", "sign_count", "created_at", "updated_at"
-           FROM "webauthn_credentials"
-           WHERE "user_id" = ?
-           ORDER BY "created_at" DESC"#,
+    let sql = format!(
+        r#"SELECT {CRED_COLS} FROM "webauthn_credentials" WHERE "user_id" = ? ORDER BY "created_at" DESC"#
+    );
+    Ok(
+        sqlx::query_as::<_, WebauthnCredentialRow>(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .fetch_all(pool)
+            .await?,
     )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
 }
 
 pub async fn list_external_ids_for_user(
@@ -141,28 +138,6 @@ pub async fn list_external_ids_for_user(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
-}
-
-pub async fn has_passkeys(pool: &SqlitePool, user_id: i64) -> AppResult<bool> {
-    let row: Option<(i64,)> =
-        sqlx::query_as(r#"SELECT "id" FROM "webauthn_credentials" WHERE "user_id" = ? LIMIT 1"#)
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.is_some())
-}
-
-pub async fn update_sign_count(pool: &SqlitePool, id: i64, sign_count: i64) -> AppResult<bool> {
-    let now = SqliteTimestamp::now();
-    let res = sqlx::query(
-        r#"UPDATE "webauthn_credentials" SET "sign_count" = ?, "updated_at" = ? WHERE "id" = ?"#,
-    )
-    .bind(sign_count)
-    .bind(now)
-    .bind(id)
-    .execute(pool)
-    .await?;
-    Ok(res.rows_affected() == 1)
 }
 
 pub async fn update_passkey_and_sign_count(

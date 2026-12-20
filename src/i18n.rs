@@ -13,14 +13,6 @@ topcoat::l10n::fluent::messages!(pub "l10n/{locale}.ftl");
 pub const EN_LOCALE: Locale = locale!("en");
 pub const PT_BR_LOCALE: Locale = locale!("pt-BR");
 
-pub fn parse_supported_locale(code: &str) -> Locale {
-    if code.eq_ignore_ascii_case("pt-br") {
-        PT_BR_LOCALE
-    } else {
-        EN_LOCALE
-    }
-}
-
 /// Strips Unicode bidirectional isolate markers (`\u{2068}` FSI / `\u{2069}` PDI)
 /// inserted by Fluent around interpolated variables when plain text is needed
 /// for JSON payloads, flash strings, or test assertions.

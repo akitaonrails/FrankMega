@@ -313,7 +313,7 @@ async fn cloudflare_trusted_proxy_ip_extraction_ban_cache_and_rack_attack_thrott
         .execute(harness.state.db.pool())
         .await
         .unwrap();
-    harness.state.rate_limiter.invalidate_ban_cache(banned_ip);
+    harness.state.rate_limiter.clear_ban_cache();
     assert_eq!(cf_client.get("/session/new").await.status, StatusCode::OK);
 
     // Untrusted public peer IP spoofing X-Forwarded-For with a banned IP is NOT tricked (peer IP is used)

@@ -152,7 +152,6 @@ pub fn build_router(state: AppState) -> Router {
     let session_lifetime = SessionLifetime(Duration::from_secs(
         state.config.session_lifetime_hours.saturating_mul(3600),
     ));
-    let topcoat_mailer = state.mailer.to_topcoat_mailer();
 
     let builder = Router::builder()
         .trusted_proxies(TrustedProxies::new().networks(middleware::TRUSTED_PROXY_CIDRS))
@@ -162,7 +161,6 @@ pub fn build_router(state: AppState) -> Router {
         .with(cookie_key)
         .with(session_lifetime)
         .with(SessionTokenStore::new(AppSessionTokenStore))
-        .with(topcoat_mailer)
         .assets(ui::load_asset_config())
         .with(state);
 

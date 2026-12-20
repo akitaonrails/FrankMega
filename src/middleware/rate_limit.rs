@@ -114,10 +114,6 @@ impl RateLimitState {
         }
     }
 
-    pub fn invalidate_ban_cache(&self, ip_address: &str) {
-        self.ban_cache.invalidate(ip_address.trim());
-    }
-
     /// Records a ban that was just written to the database so subsequent requests block immediately.
     pub fn mark_ip_banned(&self, ip_address: &str) {
         self.ban_cache.insert(ip_address.trim().to_owned(), true);

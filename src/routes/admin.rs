@@ -1,7 +1,6 @@
 //! `Admin::*` controllers: users, invitations, shared files, allowed MIME types.
 //! Every action runs `require_admin` first (`Admin::ApplicationController`).
 
-use jiff::civil::DateTime;
 use topcoat::{
     Result as TopcoatResult,
     context::{Cx, context},
@@ -408,27 +407,13 @@ pub async fn admin_invitations_new(cx: &Cx) -> TopcoatResult<Response> {
     .await
 }
 
-/// Parses a `datetime-local` value (`YYYY-MM-DDTHH:MM[:SS]`) in UTC (`config.time_zone = "UTC"`).
-fn parse_datetime_local(raw: &str) -> Option<SqliteTimestamp> {
-    let trimmed = raw.trim();
-    let dt = DateTime::strptime("%Y-%m-%dT%H:%M:%S", trimmed)
-        .or_else(|_| DateTime::strptime("%Y-%m-%dT%H:%M", trimmed))
-        .or_else(|_| DateTime::strptime("%Y-%m-%d %H:%M:%S", trimmed))
-        .ok()?;
-    let ts = dt
-        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
-        .ok()?
-        .timestamp();
-    Some(SqliteTimestamp::from_timestamp(ts))
-}
-
 #[route(POST "/admin/invitations")]
 pub async fn admin_invitations_create(cx: &Cx, form: UrlForm) -> TopcoatResult<Response> {
     let auth = require_admin(cx).await?;
     let state = context::<AppState>(cx);
     let expires_at = match form.get("invitation[expires_at]") {
         None => Some(SqliteTimestamp::now().add_hours(7 * 24)),
-        Some(raw) => parse_datetime_local(raw),
+        Some(raw) => SqliteTimestamp::parse_flexible(raw).ok(),
     };
     let Some(expires_at) = expires_at else {
         return render_html_response(
@@ -1577,7 +1562,7 @@ async fn mime_type_new_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_datetime_local, ruby_to_f};
+    use super::ruby_to_f;
 
     #[test]
     fn ruby_to_f_matches_ruby_prefix_parsing() {
@@ -1586,13 +1571,5 @@ mod tests {
         assert!((ruby_to_f("3.") - 3.0).abs() < f64::EPSILON);
         assert!(ruby_to_f("abc").abs() < f64::EPSILON);
         assert!((ruby_to_f("-1") + 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn parses_datetime_local_in_utc() {
-        let ts = parse_datetime_local("2030-01-02T03:04").unwrap();
-        assert!(ts.format_sqlite().starts_with("2030-01-02 03:04:00"));
-        assert!(parse_datetime_local("").is_none());
-        assert!(parse_datetime_local("garbage").is_none());
     }
 }
