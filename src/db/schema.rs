@@ -160,5 +160,163 @@ async fn migrate_legacy_active_storage_if_present(pool: &SqlitePool) -> AppResul
                 .await?;
         }
     }
+    // Reset any legacy Rails ActiveRecord::Encryption (`{"p":...}`) TOTP secrets and
+    // legacy `webauthn-ruby` base64 COSE credentials so upgraded accounts are never
+    // locked out after switching to Fernet tokens and `webauthn-rs` Passkey JSON.
+    sqlx::query(
+        r#"UPDATE "users"
+           SET "otp_secret" = NULL, "otp_required" = 0, "last_otp_at" = NULL
+           WHERE "otp_secret" LIKE '{%'"#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(r#"DELETE FROM "webauthn_credentials" WHERE "public_key" NOT LIKE '{%'"#)
+        .execute(pool)
+        .await?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db::{DbPool, users};
+
+    #[tokio::test]
+    async fn bootstrap_migrates_legacy_rails_schema_blobs_2fa_and_cascade_deletes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_prod.sqlite3");
+        let raw_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Simulate a legacy Rails 8.1 / v2.0.0 SQLite database (no ON DELETE CASCADE,
+        // 3 Active Storage tables, legacy JSON otp_secret, and legacy base64 COSE passkey).
+        for legacy_ddl in [
+            r#"CREATE TABLE "users" (
+                "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "banned" boolean DEFAULT FALSE NOT NULL,
+                "banned_at" datetime(6),
+                "created_at" datetime(6) NOT NULL,
+                "disk_quota_bytes" bigint,
+                "email_address" varchar NOT NULL,
+                "last_otp_at" datetime(6),
+                "otp_required" boolean DEFAULT FALSE NOT NULL,
+                "otp_secret" text,
+                "password_digest" varchar NOT NULL,
+                "role" varchar DEFAULT 'user' NOT NULL,
+                "terms_accepted_at" datetime(6),
+                "updated_at" datetime(6) NOT NULL
+            )"#,
+            r#"CREATE TABLE "sessions" (
+                "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "created_at" datetime(6) NOT NULL,
+                "expires_at" datetime(6) NOT NULL,
+                "ip_address" varchar,
+                "updated_at" datetime(6) NOT NULL,
+                "user_agent" varchar,
+                "user_id" integer NOT NULL,
+                FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+            )"#,
+            r#"CREATE TABLE "webauthn_credentials" (
+                "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "created_at" datetime(6) NOT NULL,
+                "external_id" varchar NOT NULL,
+                "nickname" varchar,
+                "public_key" text NOT NULL,
+                "sign_count" integer DEFAULT 0 NOT NULL,
+                "updated_at" datetime(6) NOT NULL,
+                "user_id" integer NOT NULL,
+                FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+            )"#,
+            r#"CREATE TABLE "invitations" (
+                "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "code" varchar NOT NULL,
+                "created_at" datetime(6) NOT NULL,
+                "created_by_id" integer NOT NULL,
+                "expires_at" datetime(6) NOT NULL,
+                "updated_at" datetime(6) NOT NULL,
+                "used_at" datetime(6),
+                "used_by_id" integer,
+                FOREIGN KEY ("created_by_id") REFERENCES "users" ("id"),
+                FOREIGN KEY ("used_by_id") REFERENCES "users" ("id")
+            )"#,
+            r#"CREATE TABLE "shared_files" (
+                "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "content_type" varchar NOT NULL,
+                "created_at" datetime(6) NOT NULL,
+                "download_count" integer DEFAULT 0 NOT NULL,
+                "download_hash" varchar NOT NULL,
+                "expires_at" datetime(6) NOT NULL,
+                "file_size" bigint NOT NULL,
+                "max_downloads" integer DEFAULT 5 NOT NULL,
+                "original_filename" varchar NOT NULL,
+                "ttl_hours" integer DEFAULT 24 NOT NULL,
+                "updated_at" datetime(6) NOT NULL,
+                "user_id" integer NOT NULL,
+                FOREIGN KEY ("user_id") REFERENCES "users" ("id")
+            )"#,
+            r#"CREATE TABLE "active_storage_blobs" ("id" integer PRIMARY KEY, "key" varchar NOT NULL)"#,
+            r#"CREATE TABLE "active_storage_attachments" ("id" integer PRIMARY KEY, "record_type" varchar NOT NULL, "record_id" bigint NOT NULL, "blob_id" bigint NOT NULL)"#,
+            r#"CREATE TABLE "schema_migrations" ("version" varchar NOT NULL PRIMARY KEY)"#,
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(legacy_ddl))
+                .execute(&raw_pool)
+                .await
+                .unwrap();
+        }
+
+        let ts = "2026-12-20 12:00:00.000000";
+        sqlx::query(r#"INSERT INTO "users" ("id","email_address","password_digest","role","otp_required","otp_secret","created_at","updated_at") VALUES (1,'admin@example.com','x','admin',1,'{"p":"legacy"}',?,?),(2,'member@example.com','x','user',0,NULL,?,?)"#)
+            .bind(ts).bind(ts).bind(ts).bind(ts)
+            .execute(&raw_pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "sessions" ("user_id","expires_at","created_at","updated_at") VALUES (2,?,?,?)"#)
+            .bind(ts).bind(ts).bind(ts)
+            .execute(&raw_pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "webauthn_credentials" ("user_id","external_id","public_key","created_at","updated_at") VALUES (1,'ext1','pQECAyYgASFYLegacyCose==',?,?)"#)
+            .bind(ts).bind(ts)
+            .execute(&raw_pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "shared_files" ("id","user_id","original_filename","content_type","file_size","download_hash","expires_at","created_at","updated_at") VALUES (10,2,'doc.pdf','application/pdf',42,'hash123',?,?,?)"#)
+            .bind(ts).bind(ts).bind(ts)
+            .execute(&raw_pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "active_storage_blobs" ("id","key") VALUES (99,'ab12cd34ef56gh78ij90kl12mn34')"#)
+            .execute(&raw_pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "active_storage_attachments" ("id","record_type","record_id","blob_id") VALUES (1,'SharedFile',10,99)"#)
+            .execute(&raw_pool).await.unwrap();
+        raw_pool.close().await;
+
+        let db = DbPool::connect_and_bootstrap(&db_path, "production")
+            .await
+            .unwrap();
+
+        let (key,): (String,) =
+            sqlx::query_as(r#"SELECT "storage_key" FROM "shared_files" WHERE "id" = 10"#)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(key, "ab12cd34ef56gh78ij90kl12mn34");
+
+        let (otp_req, otp_sec): (bool, Option<String>) =
+            sqlx::query_as(r#"SELECT "otp_required", "otp_secret" FROM "users" WHERE "id" = 1"#)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(!otp_req && otp_sec.is_none());
+
+        let (cred_count,): (i64,) =
+            sqlx::query_as(r#"SELECT COUNT(*) FROM "webauthn_credentials""#)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(cred_count, 0);
+
+        // Cascade user deletion succeeds even when legacy tables lacked ON DELETE CASCADE.
+        let keys = users::delete_user_cascade(&db, 2, None).await.unwrap();
+        assert_eq!(keys, vec!["ab12cd34ef56gh78ij90kl12mn34"]);
+    }
 }

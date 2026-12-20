@@ -687,12 +687,22 @@ pub async fn delete_user_cascade(
     .await?;
     let blob_keys: Vec<String> = key_rows.into_iter().map(|(k,)| k).collect();
 
-    // Dependent `sessions`, `webauthn_credentials`, `shared_files`, and `invitations`
-    // are cleaned up automatically by SQLite `ON DELETE CASCADE` / `ON DELETE SET NULL`.
-    sqlx::query(r#"DELETE FROM "users" WHERE "id" = ?"#)
-        .bind(user_id)
-        .execute(tx.conn())
-        .await?;
+    // Explicitly delete/nullify dependent rows in addition to `ON DELETE CASCADE`
+    // so databases upgraded in-place from Rails 8.1 (whose original `CREATE TABLE`
+    // lacked `ON DELETE CASCADE`) never fail under `PRAGMA foreign_keys = ON`.
+    for stmt in [
+        r#"DELETE FROM "shared_files" WHERE "user_id" = ?"#,
+        r#"DELETE FROM "sessions" WHERE "user_id" = ?"#,
+        r#"DELETE FROM "webauthn_credentials" WHERE "user_id" = ?"#,
+        r#"UPDATE "invitations" SET "used_by_id" = NULL WHERE "used_by_id" = ?"#,
+        r#"DELETE FROM "invitations" WHERE "created_by_id" = ?"#,
+        r#"DELETE FROM "users" WHERE "id" = ?"#,
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(stmt))
+            .bind(user_id)
+            .execute(tx.conn())
+            .await?;
+    }
 
     tx.commit().await?;
 
